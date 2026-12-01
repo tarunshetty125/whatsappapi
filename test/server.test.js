@@ -12,6 +12,8 @@ const {
   verifyBridgeToken,
   decodePngDataUrl,
   createBridgeServer,
+  createMemoryCacheStore,
+  createSentMessageStore,
 } = require("../lib/bridge-core");
 
 function makeSamplePngDataUrl() {
@@ -196,4 +198,32 @@ test("decodePngDataUrl enforces PNG size and header signature", () => {
   assert.throws(() => decodePngDataUrl("data:image/png;base64,Tm90QVBORw=="), /buffer size/);
   const fakePng = Buffer.from("NotAPNGPayloadHeader1234").toString("base64");
   assert.throws(() => decodePngDataUrl(`data:image/png;base64,${fakePng}`), /PNG header/);
+});
+
+test("createMemoryCacheStore supports Baileys CacheStore API with TTL and bounded capacity", async () => {
+  const store = createMemoryCacheStore({ ttlMs: 120, maxEntries: 2 });
+  store.set("k1", 1);
+  store.set("k2", 2);
+  store.set("k3", 3);
+  assert.equal(store.get("k1"), undefined);
+  assert.equal(store.get("k2"), 2);
+  assert.equal(store.get("k3"), 3);
+  store.del("k2");
+  assert.equal(store.get("k2"), undefined);
+  await new Promise((r) => setTimeout(r, 140));
+  assert.equal(store.get("k3"), undefined);
+  store.set("k4", 4);
+  store.flushAll();
+  assert.equal(store.get("k4"), undefined);
+});
+
+test("createSentMessageStore returns cached proto message across JID variants for Baileys retries", async () => {
+  const sentStore = createSentMessageStore({ ttlMs: 1000, maxEntries: 5 });
+  const fakeMessage = { imageMessage: { mimetype: "image/png", caption: "Payment QR" } };
+  assert.equal(sentStore.remember({ key: { id: "BAE5-MSG-001", remoteJid: "917026994673@s.whatsapp.net" }, message: fakeMessage }), true);
+  assert.deepEqual(
+    await sentStore.getMessage({ id: "BAE5-MSG-001", remoteJid: "12345@lid", fromMe: true }),
+    fakeMessage,
+  );
+  assert.equal(await sentStore.getMessage({ id: "UNKNOWN-ID" }), undefined);
 });
