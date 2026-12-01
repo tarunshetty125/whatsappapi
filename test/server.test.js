@@ -141,6 +141,15 @@ test("bridge rejects unauthenticated requests, rejects invalid PNGs, deduplicate
           whatsappNumber: "9876543210",
           contactPerson: "Tarun Shetty",
           amountText: "₹250.00",
+          timerText: "Approve payment within 08:57 mins",
+          paymentDetails: {
+            serviceLabel: "Special Entry Darshan",
+            dateLabel: "15 Dec 2026",
+            slotLabel: "09:00 AM",
+            ticketId: "#5677381",
+            pilgrimCount: 2,
+            pilgrimNames: ["Ravi Kumar", "Sita Devi"],
+          },
           dedupKey: "session-6508077-hash1",
           qrDataUrl,
         }),
@@ -165,8 +174,14 @@ test("bridge rejects unauthenticated requests, rejects invalid PNGs, deduplicate
     assert.equal(j2.duplicate, true);
     assert.equal(sentCalls.length, 1);
     assert.equal(sentCalls[0].jid, "919876543210@s.whatsapp.net");
-    assert.ok(sentCalls[0].caption.includes("*TARUN SHETTY'S PAYMENT*"));
-    assert.ok(sentCalls[0].caption.includes("₹250.00"));
+    assert.ok(sentCalls[0].caption.includes("*TARUN SHETTY'S TTD PAYMENT*"));
+    assert.ok(sentCalls[0].caption.includes("Service: Special Entry Darshan"));
+    assert.ok(sentCalls[0].caption.includes("Date & Slot: 15 Dec 2026 • 09:00 AM"));
+    assert.ok(sentCalls[0].caption.includes("Ticket ID: #5677381"));
+    assert.ok(sentCalls[0].caption.includes("Pilgrims (2): Ravi Kumar, Sita Devi"));
+    assert.ok(sentCalls[0].caption.includes("Amount: ₹250.00"));
+    assert.ok(sentCalls[0].caption.includes("Time Left: Approve payment within 08:57 mins"));
+    assert.ok(sentCalls[0].caption.includes("Payee: Tirumala Tirupati Devasthanams (Official UPI)"));
 
     // 6. Repeat post-completion request with same dedupKey also blocked from double send
     const r3 = await fetch(`${baseUrl}/send-qr`, {
