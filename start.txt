@@ -1,1 +1,14 @@
 cd "/Users/tarunshetty/Desktop/parakeetai/ttd-whatsapp-bridge" && npm start
+
+
+
+To switch numbers or scan a fresh WhatsApp Linked Devices QR:
+
+1. In your bridge Terminal, press **`Ctrl+C`**.
+2. Delete only `auth_info/` and restart:
+   ```bash
+   cd "/Users/tarunshetty/Desktop/parakeetai/ttd-whatsapp-bridge" && rm -rf auth_info && npm start
+   ```
+3. A fresh QR will print in Terminal — scan it on the phone/SIM you want under **WhatsApp → Linked Devices → Link a Device** *(you can also remove the old `Mac OS (Chrome)` device from your previous phone's Linked Devices list)*.
+
+**Good part:** `.bridge-token` stays untouched when you delete `auth_info/`, so your `X-TTD-Bridge-Token` in all Chrome profiles stays the exact same (no re-pasting needed).
