@@ -1,0 +1,17 @@
+{
+  "name": "ttd-whatsapp-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Shared localhost WhatsApp QR bridge for TTD Fast-Book Chrome profiles",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "token": "node -e \"console.log(require('./lib/bridge-core').loadOrCreateToken(__dirname))\"",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.16",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}
