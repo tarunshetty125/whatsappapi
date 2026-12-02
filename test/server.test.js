@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
@@ -14,6 +15,9 @@ const {
   createBridgeServer,
   createMemoryCacheStore,
   createSentMessageStore,
+  createJidResolver,
+  classifyDisconnectReason,
+  computeReconnectDelayMs,
 } = require("../lib/bridge-core");
 
 function makeSamplePngDataUrl() {
@@ -241,4 +245,292 @@ test("createSentMessageStore returns cached proto message across JID variants fo
     fakeMessage,
   );
   assert.equal(await sentStore.getMessage({ id: "UNKNOWN-ID" }), undefined);
+});
+
+test("createJidResolver caches verified JIDs per account and never caches transient errors or unregistered numbers", async () => {
+  let account = "919900001111";
+  let lookupCalls = 0;
+  let mode = "transient-error";
+  const warnings = [];
+  const resolver = createJidResolver({
+    ttlMs: 160,
+    maxEntries: 5,
+    lookupTimeoutMs: 50,
+    getAccountKey: () => account,
+    logger: { warn: (m) => warnings.push(String(m)) },
+  });
+
+  const lookupFn = async (num) => {
+    lookupCalls += 1;
+    if (mode === "transient-error") throw new Error("Socket busy");
+    if (mode === "hang") return new Promise(() => {});
+    if (mode === "empty") return [];
+    if (mode === "unregistered") return [{ exists: false, jid: `${num}@s.whatsapp.net` }];
+    return [{ exists: true, jid: `${num}@s.whatsapp.net` }];
+  };
+
+  // 1. Transient error never caches confirmed validity -> second call still performs lookup
+  const rErr = await resolver.resolve("919876543210", lookupFn, "919876543210@s.whatsapp.net");
+  assert.equal(rErr.verified, false);
+  assert.equal(rErr.cached, false);
+  assert.equal(warnings.length, 1);
+
+  mode = "hang";
+  const rTimeout = await resolver.resolve("919876543210", lookupFn, "919876543210@s.whatsapp.net");
+  assert.equal(rTimeout.verified, false);
+  assert.equal(rTimeout.cached, false);
+  assert.equal(lookupCalls, 2);
+
+  mode = "empty";
+  const rEmpty = await resolver.resolve("919876543210", lookupFn, "919876543210@s.whatsapp.net");
+  assert.equal(rEmpty.verified, false);
+  assert.equal(lookupCalls, 3);
+
+  // 2. Unregistered number throws cleanly without caching
+  mode = "unregistered";
+  await assert.rejects(
+    () => resolver.resolve("919876543210", lookupFn, "919876543210@s.whatsapp.net"),
+    /not registered/,
+  );
+  assert.equal(lookupCalls, 4);
+
+  // 3. Confirmed exists:true caches JID and eliminates duplicate lookups
+  mode = "valid";
+  const rOk1 = await resolver.resolve("919876543210", lookupFn, "919876543210@s.whatsapp.net");
+  const rOk2 = await resolver.resolve("919876543210", lookupFn, "919876543210@s.whatsapp.net");
+  assert.equal(rOk1.verified, true);
+  assert.equal(rOk1.cached, false);
+  assert.equal(rOk2.verified, true);
+  assert.equal(rOk2.cached, true);
+  assert.equal(lookupCalls, 5);
+
+  // 4. Switching linked account forces fresh lookup
+  account = "919900002222";
+  const rAcct = await resolver.resolve("919876543210", lookupFn, "919876543210@s.whatsapp.net");
+  assert.equal(rAcct.cached, false);
+  assert.equal(lookupCalls, 6);
+
+  // 5. Invalidate & TTL expiry trigger fresh lookup
+  resolver.invalidate("919876543210");
+  await resolver.resolve("919876543210", lookupFn, "919876543210@s.whatsapp.net");
+  assert.equal(lookupCalls, 7);
+  await new Promise((r) => setTimeout(r, 180));
+  await resolver.resolve("919876543210", lookupFn, "919876543210@s.whatsapp.net");
+  assert.equal(lookupCalls, 8);
+});
+
+test("classifyDisconnectReason and computeReconnectDelayMs separate terminal stops from transient backoff", () => {
+  const enumMock = {
+    loggedOut: 401,
+    forbidden: 403,
+    multideviceMismatch: 411,
+    connectionReplaced: 440,
+    badSession: 500,
+    restartRequired: 515,
+    connectionClosed: 428,
+  };
+  assert.equal(classifyDisconnectReason(401, enumMock).shouldReconnect, false);
+  assert.equal(classifyDisconnectReason(401, enumMock).clearJidCache, true);
+  assert.equal(classifyDisconnectReason(440, enumMock).shouldReconnect, false);
+  assert.equal(classifyDisconnectReason(403, enumMock).shouldReconnect, false);
+  assert.equal(classifyDisconnectReason(515, enumMock).shouldReconnect, true);
+  assert.equal(classifyDisconnectReason(428, enumMock).shouldReconnect, true);
+
+  assert.equal(computeReconnectDelayMs(0, { baseMs: 1000, maxMs: 10000, jitterMs: 0 }), 1000);
+  assert.equal(computeReconnectDelayMs(2, { baseMs: 1000, maxMs: 10000, jitterMs: 0 }), 4000);
+  assert.equal(computeReconnectDelayMs(8, { baseMs: 1000, maxMs: 10000, jitterMs: 0 }), 10000);
+});
+
+test("sequential queue enforces operational pacing, non-overlapping timed-out sends, ambiguous dedup, and queue cap", async () => {
+  const token = "queue-pacing-token-1234567890abcd";
+  const events = [];
+  let active = 0;
+  let maxActive = 0;
+
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    minSendIntervalMs: 45,
+    maxQueueDepth: 2,
+    sendTimeoutMs: 150,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••0001" }),
+    sendImageFn: async (payload) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      const startAt = Date.now();
+      events.push({ type: "start", key: payload.contactPerson, at: startAt });
+      let workMs = 10;
+      if (payload.contactPerson === "Slow") workMs = 260;
+      else if (payload.contactPerson === "Cap1") workMs = 55;
+      await new Promise((r) => setTimeout(r, workMs));
+      const endAt = Date.now();
+      events.push({ type: "end", key: payload.contactPerson, at: endAt });
+      active -= 1;
+      return { messageId: `msg-${payload.contactPerson}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+
+  const addr = await bridge.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const qrDataUrl = makeSamplePngDataUrl();
+  const postQr = (contactPerson, dedupKey) =>
+    fetch(`${baseUrl}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ whatsappNumber: "9876543210", contactPerson, dedupKey, qrDataUrl }),
+    });
+
+  try {
+    // 1. Two paced quick sends run strictly sequentially with >= minSendIntervalMs gap
+    const [p1, p2] = await Promise.all([postQr("Fast1", "k-fast-1"), postQr("Fast2", "k-fast-2")]);
+    assert.equal(p1.status, 200);
+    assert.equal(p2.status, 200);
+    assert.equal(maxActive, 1);
+    const fast1End = events.find((e) => e.type === "end" && e.key === "Fast1").at;
+    const fast2Start = events.find((e) => e.type === "start" && e.key === "Fast2").at;
+    assert.ok(fast2Start - fast1End >= 35, `expected >= ~45ms pacing gap, got ${fast2Start - fast1End}ms`);
+
+    // 2. Queue depth limit rejects excess requests above maxQueueDepth (2) cleanly with 503
+    await new Promise((r) => setTimeout(r, 55));
+    const q1 = postQr("Cap1", "k-cap-1");
+    const q2 = postQr("Cap2", "k-cap-2");
+    await new Promise((r) => setTimeout(r, 15));
+    const qOverflow = await postQr("CapOverflow", "k-cap-overflow");
+    assert.equal(qOverflow.status, 503);
+    const [rCap1, rCap2] = await Promise.all([q1, q2]);
+    assert.equal(rCap1.status, 200);
+    assert.equal(rCap2.status, 200);
+
+    // 3. Timed-out slow send returns 504 at 150ms, keeps dedupKey active while finishing at ~260ms,
+    // and blocks another queued send from overlapping it on the socket
+    await new Promise((r) => setTimeout(r, 55));
+    const slowRes = await postQr("Slow", "k-slow");
+    assert.equal(slowRes.status, 504);
+
+    // Wait 55ms (~205ms elapsed; Slow still has ~55ms remaining) before retry + queued send
+    await new Promise((r) => setTimeout(r, 55));
+    const [retrySlowRes, afterSlowRes] = await Promise.all([
+      postQr("Slow", "k-slow"),
+      postQr("AfterSlow", "k-after-slow"),
+    ]);
+    assert.equal(retrySlowRes.status, 200);
+    assert.equal((await retrySlowRes.json()).duplicate, true);
+    assert.equal(afterSlowRes.status, 200);
+
+    // Post-completion retry with same dedupKey also returns duplicate: true
+    const afterCompletionRetry = await postQr("Slow", "k-slow");
+    assert.equal(afterCompletionRetry.status, 200);
+    assert.equal((await afterCompletionRetry.json()).duplicate, true);
+
+    const slowStarts = events.filter((e) => e.type === "start" && e.key === "Slow");
+    assert.equal(slowStarts.length, 1, "timed-out slow dedupKey must never start twice");
+    const slowEnd = events.find((e) => e.type === "end" && e.key === "Slow").at;
+    const afterStart = events.find((e) => e.type === "start" && e.key === "AfterSlow").at;
+    assert.ok(afterStart >= slowEnd, "timed-out still-running send must never overlap next queued send");
+    assert.equal(maxActive, 1);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("bridge waitForConnectionFn recovers brief disconnects and rejects untrusted Host/Origin with 403", async () => {
+  const token = "security-disconnect-token-1234567890";
+  let connected = false;
+  let sendCount = 0;
+
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    getSocketState: () => ({ connected, selfPhoneMasked: connected ? "••••1111" : "" }),
+    waitForConnectionFn: async () => {
+      if (connected) return true;
+      await new Promise((r) => setTimeout(r, 35));
+      return connected;
+    },
+    sendImageFn: async () => {
+      sendCount += 1;
+      return { messageId: `msg-${sendCount}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+
+  const addr = await bridge.listen();
+  const qrDataUrl = makeSamplePngDataUrl();
+  try {
+    // 1. Untrusted browser Origin rejected with 403
+    const badOrigin = await fetch(`http://127.0.0.1:${addr.port}/send-qr`, {
+      method: "POST",
+      headers: {
+        Origin: "https://evil.example.com",
+        "Content-Type": "application/json",
+        "X-TTD-Bridge-Token": token,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(badOrigin.status, 403);
+
+    // 2. DNS-rebinding Host header rejected with 403 via raw http.request
+    const badHostStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: addr.port,
+          path: "/health",
+          method: "GET",
+          headers: {
+            Host: "attacker.example.com:3847",
+            "X-TTD-Bridge-Token": token,
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(badHostStatus, 403);
+
+    // 3. Allowed Chrome extension Origin succeeds cleanly
+    connected = true;
+    const extHealth = await fetch(`http://127.0.0.1:${addr.port}/health`, {
+      headers: {
+        Origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "X-TTD-Bridge-Token": token,
+      },
+    });
+    assert.equal(extHealth.status, 200);
+    assert.equal(
+      extHealth.headers.get("access-control-allow-origin"),
+      "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+
+    // 4. Stays disconnected through grace wait -> 503 without calling sendImageFn
+    connected = false;
+    const resOffline = await fetch(`http://127.0.0.1:${addr.port}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "k-offline", qrDataUrl }),
+    });
+    assert.equal(resOffline.status, 503);
+    assert.equal(sendCount, 0);
+
+    // 5. Reconnects during grace wait -> sends cleanly on same request
+    setTimeout(() => {
+      connected = true;
+    }, 15);
+    const resRecovered = await fetch(`http://127.0.0.1:${addr.port}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "k-recovered", qrDataUrl }),
+    });
+    assert.equal(resRecovered.status, 200);
+    assert.equal(sendCount, 1);
+  } finally {
+    await bridge.close();
+  }
 });

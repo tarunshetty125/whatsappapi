@@ -7,11 +7,28 @@ const {
   createBridgeServer,
   createMemoryCacheStore,
   createSentMessageStore,
+  createJidResolver,
+  classifyDisconnectReason,
+  computeReconnectDelayMs,
 } = require("./lib/bridge-core");
 
+function readIntEnv(name, fallback, min = 0, max = 86400000) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(parsed)));
+}
+
 const HOST = "127.0.0.1";
-const PORT = Number(process.env.TTD_BRIDGE_PORT || 3847);
+const PORT = readIntEnv("TTD_BRIDGE_PORT", 3847, 1, 65535);
 const AUTH_DIR = path.join(__dirname, "auth_info");
+const MIN_SEND_INTERVAL_MS = readIntEnv("TTD_BRIDGE_MIN_SEND_INTERVAL_MS", 350, 0, 15000);
+const JID_CACHE_TTL_MS = readIntEnv("TTD_BRIDGE_JID_CACHE_TTL_MS", 21600000, 1000, 7 * 24 * 60 * 60 * 1000);
+const SEND_TIMEOUT_MS = readIntEnv("TTD_BRIDGE_SEND_TIMEOUT_MS", 8000, 500, 60000);
+const RECONNECT_GRACE_MS = readIntEnv("TTD_BRIDGE_RECONNECT_GRACE_MS", 2000, 0, 10000);
+const MAX_QUEUE_DEPTH = readIntEnv("TTD_BRIDGE_MAX_QUEUE_DEPTH", 20, 1, 200);
+const MEDIA_UPLOAD_TIMEOUT_MS = Math.min(SEND_TIMEOUT_MS, 6000);
 
 let baileysModule = null;
 async function getBaileys() {
@@ -41,8 +58,55 @@ function installSignalLogFilter() {
 let activeSocket = null;
 let isConnected = false;
 let selfPhoneMasked = "";
+let activeAccountKey = "";
+let terminalDisconnectMessage = "";
+let reconnectAttempt = 0;
 let reconnectTimer = null;
 let shuttingDown = false;
+const connectionWaiters = new Set();
+
+const jidResolver = createJidResolver({
+  ttlMs: JID_CACHE_TTL_MS,
+  maxEntries: 500,
+  getAccountKey: () => activeAccountKey || "default",
+});
+
+function resolveConnectionWaiters(ready) {
+  for (const waiter of connectionWaiters) {
+    clearTimeout(waiter.timer);
+    connectionWaiters.delete(waiter);
+    waiter.resolve(Boolean(ready));
+  }
+}
+
+function waitForConnectedSocket(graceMs = RECONNECT_GRACE_MS) {
+  if (isConnected && activeSocket) {
+    return Promise.resolve(true);
+  }
+  if (shuttingDown || terminalDisconnectMessage || graceMs <= 0) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    const waiter = { resolve, timer: null };
+    waiter.timer = setTimeout(() => {
+      connectionWaiters.delete(waiter);
+      resolve(Boolean(isConnected && activeSocket));
+    }, graceMs);
+    connectionWaiters.add(waiter);
+  });
+}
+
+function isLikelyRecipientOrJidError(err) {
+  const msg = String(err?.message || "").toLowerCase();
+  const code = Number(err?.output?.statusCode || err?.data || 0);
+  return (
+    code === 404 ||
+    msg.includes("not registered") ||
+    msg.includes("item-not-found") ||
+    msg.includes("invalid jid") ||
+    msg.includes("recipient")
+  );
+}
 
 async function startWhatsAppSocket() {
   if (shuttingDown) return;
@@ -100,14 +164,24 @@ async function startWhatsAppSocket() {
   });
 
   sock.ev.on("connection.update", (update) => {
+    if (sock !== activeSocket) return;
     const { connection, lastDisconnect, qr } = update || {};
     if (qr) {
+      terminalDisconnectMessage = "";
       console.log("\n[WA-Bridge] Scan this WhatsApp Linked Devices QR (use a dedicated/spare SIM if available):");
       qrcode.generate(qr, { small: true });
     }
     if (connection === "open") {
+      const rawAccount = String(sock.user?.id?.split(":")[0] || sock.user?.id || "");
+      if (activeAccountKey && rawAccount && activeAccountKey !== rawAccount) {
+        jidResolver.clear();
+      }
+      activeAccountKey = rawAccount || activeAccountKey;
       isConnected = true;
-      selfPhoneMasked = maskPhone(sock.user?.id?.split(":")[0] || sock.user?.id || "");
+      terminalDisconnectMessage = "";
+      reconnectAttempt = 0;
+      selfPhoneMasked = maskPhone(rawAccount);
+      resolveConnectionWaiters(true);
       console.log(`[WA-Bridge] WhatsApp connected (${selfPhoneMasked})`);
       return;
     }
@@ -115,19 +189,29 @@ async function startWhatsAppSocket() {
       isConnected = false;
       selfPhoneMasked = "";
       const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const loggedOut = statusCode === DisconnectReason.loggedOut;
-      if (loggedOut) {
-        console.warn("[WA-Bridge] WhatsApp device logged out. Delete auth_info/ and restart to re-link.");
+      const decision = classifyDisconnectReason(statusCode, DisconnectReason);
+      if (decision.clearJidCache) {
+        jidResolver.clear();
+      }
+      if (!decision.shouldReconnect) {
+        terminalDisconnectMessage =
+          `WhatsApp session closed (${decision.reasonLabel}) — check auth_info/ and re-link in bridge terminal`;
+        resolveConnectionWaiters(false);
+        console.warn(`[WA-Bridge] ${terminalDisconnectMessage}`);
         return;
       }
       if (!shuttingDown && !reconnectTimer) {
-        console.warn("[WA-Bridge] Connection closed — reconnecting in 3s...");
+        const waitDelayMs = computeReconnectDelayMs(reconnectAttempt, { baseMs: decision.baseDelayMs });
+        reconnectAttempt += 1;
+        console.warn(
+          `[WA-Bridge] Connection closed (${decision.reasonLabel}) — reconnecting in ${waitDelayMs}ms (attempt ${reconnectAttempt})...`,
+        );
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
           startWhatsAppSocket().catch((err) =>
             console.error("[WA-Bridge] Reconnect error:", err.message),
           );
-        }, 3000);
+        }, waitDelayMs);
       }
     }
   });
@@ -135,31 +219,54 @@ async function startWhatsAppSocket() {
 
 async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption }) {
   if (!activeSocket || !isConnected) {
-    throw new Error("WhatsApp socket is not connected");
-  }
-  let targetJid = jid;
-  if (typeof activeSocket.onWhatsApp === "function") {
-    try {
-      const results = await activeSocket.onWhatsApp(whatsappNumber);
-      const entry = Array.isArray(results) ? results[0] : null;
-      if (entry && entry.exists === false) {
-        throw new Error("Recipient number is not registered on WhatsApp");
-      }
-      if (entry?.jid) targetJid = entry.jid;
-    } catch (err) {
-      if (String(err?.message || "").includes("not registered")) {
-        throw err;
-      }
-    }
+    throw new Error(terminalDisconnectMessage || "WhatsApp socket is not connected");
   }
 
-  const sent = await activeSocket.sendMessage(targetJid, {
-    image: pngBuffer,
-    mimetype: "image/png",
-    caption,
-  });
-  sentMessageStore.remember(sent);
-  return { messageId: sent?.key?.id || null };
+  const lookupFn = typeof activeSocket.onWhatsApp === "function"
+    ? (num) => activeSocket.onWhatsApp(num)
+    : null;
+  const resolved = await jidResolver.resolve(whatsappNumber, lookupFn, jid);
+  const targetJid = resolved.jid || jid;
+
+  if (!activeSocket || !isConnected) {
+    throw new Error(terminalDisconnectMessage || "WhatsApp socket disconnected before send dispatch");
+  }
+
+  const attemptMessageId = typeof baileysModule?.generateMessageIDV2 === "function"
+    ? baileysModule.generateMessageIDV2(activeSocket.user?.id)
+    : undefined;
+
+  // Safeguard 1: Once sendMessage dispatch begins, never auto-resend on error/timeout.
+  try {
+    const sent = await activeSocket.sendMessage(
+      targetJid,
+      {
+        image: pngBuffer,
+        mimetype: "image/png",
+        caption,
+      },
+      {
+        mediaUploadTimeoutMs: MEDIA_UPLOAD_TIMEOUT_MS,
+        ...(attemptMessageId ? { messageId: attemptMessageId } : {}),
+      },
+    );
+    sentMessageStore.remember(sent);
+    return { messageId: sent?.key?.id || attemptMessageId || null };
+  } catch (err) {
+    if (attemptMessageId) {
+      const echoed = await sentMessageStore.getMessage({ id: attemptMessageId });
+      if (echoed) {
+        return { messageId: attemptMessageId };
+      }
+    }
+    if (resolved.cached && isLikelyRecipientOrJidError(err)) {
+      jidResolver.invalidate(whatsappNumber);
+    }
+    if (!isConnected) {
+      throw new Error("WhatsApp disconnected during send — check WhatsApp before retrying");
+    }
+    throw err;
+  }
 }
 
 async function main() {
@@ -169,7 +276,15 @@ async function main() {
     host: HOST,
     port: PORT,
     expectedToken: token,
-    getSocketState: () => ({ connected: isConnected, selfPhoneMasked }),
+    minSendIntervalMs: MIN_SEND_INTERVAL_MS,
+    maxQueueDepth: MAX_QUEUE_DEPTH,
+    sendTimeoutMs: SEND_TIMEOUT_MS,
+    getSocketState: () => ({
+      connected: isConnected,
+      selfPhoneMasked,
+      terminalError: terminalDisconnectMessage || "",
+    }),
+    waitForConnectionFn: () => waitForConnectedSocket(RECONNECT_GRACE_MS),
     sendImageFn: sendQrImage,
   });
 
@@ -177,6 +292,9 @@ async function main() {
   console.log("=========================================================");
   console.log(`TTD WhatsApp Bridge listening on http://${HOST}:${PORT}`);
   console.log(`X-TTD-Bridge-Token: ${token}`);
+  console.log(
+    `Queue pacing: ${MIN_SEND_INTERVAL_MS}ms | Send timeout: ${SEND_TIMEOUT_MS}ms | JID cache TTL: ${Math.round(JID_CACHE_TTL_MS / 3600000)}h`,
+  );
   console.log("(Paste this token once into Chrome Extension Bridge Settings)");
   console.log("=========================================================");
 
@@ -185,6 +303,7 @@ async function main() {
   const shutdown = async () => {
     shuttingDown = true;
     if (reconnectTimer) clearTimeout(reconnectTimer);
+    resolveConnectionWaiters(false);
     try {
       activeSocket?.end?.(undefined);
     } catch (_) {}
