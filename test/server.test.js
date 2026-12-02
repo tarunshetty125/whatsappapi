@@ -202,12 +202,13 @@ test("bridge rejects unauthenticated requests, rejects invalid PNGs, deduplicate
     assert.equal((await r3.json()).duplicate, true);
     assert.equal(sentCalls.length, 1);
 
-    // 7. Logs never expose token, base64 QR data, or full phone number
+    // 7. Logs never expose token, base64 QR data, or full phone number, while including banner name label
     const allLogText = logs.join("\n");
     assert.ok(!allLogText.includes(token));
     assert.ok(!allLogText.includes("9876543210"));
     assert.ok(!allLogText.includes("TEST_QR_PNG_DATA"));
     assert.ok(allLogText.includes("••••3210"));
+    assert.ok(allLogText.includes("••••3210 (TARUN SHETTY'S PAYMENT)"));
   } finally {
     await bridge.close();
   }
