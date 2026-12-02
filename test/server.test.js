@@ -10,6 +10,7 @@ const {
   formatWhatsappDisplay,
   maskPhone,
   loadOrCreateToken,
+  syncExtensionBridgeConfig,
   verifyBridgeToken,
   decodePngDataUrl,
   createBridgeServer,
@@ -533,5 +534,79 @@ test("bridge waitForConnectionFn recovers brief disconnects and rejects untruste
     assert.equal(sendCount, 1);
   } finally {
     await bridge.close();
+  }
+});
+
+test("syncExtensionBridgeConfig writes local extension config cleanly and createBridgeServer supports live token updates", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-wa-sync-"));
+  const bridgeDir = path.join(tmpRoot, "ttd-whatsapp-bridge");
+  const extDir = path.join(tmpRoot, "ttd-fast-book-copy");
+  const nonTtdDir = path.join(tmpRoot, "other-ext");
+  fs.mkdirSync(bridgeDir, { recursive: true });
+  fs.mkdirSync(extDir, { recursive: true });
+  fs.mkdirSync(nonTtdDir, { recursive: true });
+  fs.writeFileSync(path.join(extDir, "manifest.json"), JSON.stringify({ name: "TTD Fast-Book V2 (API)" }));
+  fs.writeFileSync(path.join(nonTtdDir, "manifest.json"), JSON.stringify({ name: "Unrelated Extension" }));
+
+  try {
+    let activeToken = loadOrCreateToken(bridgeDir);
+    const firstSync = syncExtensionBridgeConfig({
+      baseDir: bridgeDir,
+      bridgeUrl: "http://127.0.0.1:3847",
+      bridgeToken: activeToken,
+    });
+    assert.equal(firstSync.writtenPaths.length, 1);
+    assert.equal(firstSync.writtenPaths[0], path.join(extDir, "wa-bridge.local.json"));
+    assert.equal(fs.existsSync(path.join(nonTtdDir, "wa-bridge.local.json")), false);
+
+    const parsed1 = JSON.parse(fs.readFileSync(firstSync.writtenPaths[0], "utf8"));
+    assert.equal(parsed1.bridgeUrl, "http://127.0.0.1:3847");
+    assert.equal(parsed1.bridgeToken, activeToken);
+
+    assert.throws(
+      () => syncExtensionBridgeConfig({ baseDir: bridgeDir, bridgeUrl: "https://evil.example.com", bridgeToken: activeToken }),
+      /non-loopback/,
+    );
+
+    const bridge = createBridgeServer({
+      host: "127.0.0.1",
+      port: 0,
+      expectedToken: () => activeToken,
+      getSocketState: () => ({ connected: true, selfPhoneMasked: "••••0001" }),
+      sendImageFn: async () => ({ messageId: "m1" }),
+      logger: { log() {}, warn() {} },
+    });
+    const addr = await bridge.listen();
+    try {
+      const okOld = await fetch(`http://127.0.0.1:${addr.port}/health`, {
+        headers: { "X-TTD-Bridge-Token": activeToken },
+      });
+      assert.equal(okOld.status, 200);
+
+      // Simulate revoked .bridge-token rotated to fresh token + rewritten extension JSON
+      const prevToken = activeToken;
+      activeToken = "fresh-rotated-bridge-token-9988776655443322";
+      syncExtensionBridgeConfig({
+        baseDir: bridgeDir,
+        bridgeUrl: `http://127.0.0.1:${addr.port}`,
+        bridgeToken: activeToken,
+      });
+      const parsed2 = JSON.parse(fs.readFileSync(path.join(extDir, "wa-bridge.local.json"), "utf8"));
+      assert.equal(parsed2.bridgeToken, activeToken);
+
+      const staleRes = await fetch(`http://127.0.0.1:${addr.port}/health`, {
+        headers: { "X-TTD-Bridge-Token": prevToken },
+      });
+      assert.equal(staleRes.status, 401);
+
+      const freshRes = await fetch(`http://127.0.0.1:${addr.port}/health`, {
+        headers: { "X-TTD-Bridge-Token": activeToken },
+      });
+      assert.equal(freshRes.status, 200);
+    } finally {
+      await bridge.close();
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

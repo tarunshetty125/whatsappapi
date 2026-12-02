@@ -4,6 +4,7 @@ const qrcode = require("qrcode-terminal");
 const {
   maskPhone,
   loadOrCreateToken,
+  syncExtensionBridgeConfig,
   createBridgeServer,
   createMemoryCacheStore,
   createSentMessageStore,
@@ -59,11 +60,26 @@ let activeSocket = null;
 let isConnected = false;
 let selfPhoneMasked = "";
 let activeAccountKey = "";
+let currentBridgeToken = "";
 let terminalDisconnectMessage = "";
 let reconnectAttempt = 0;
 let reconnectTimer = null;
 let shuttingDown = false;
 const connectionWaiters = new Set();
+
+function refreshBridgeTokenAndSync(reason = "startup") {
+  currentBridgeToken = loadOrCreateToken(__dirname);
+  const synced = syncExtensionBridgeConfig({
+    baseDir: __dirname,
+    bridgeUrl: `http://${HOST}:${PORT}`,
+    bridgeToken: currentBridgeToken,
+  });
+  if (synced.writtenPaths.length > 0 && reason === "startup") {
+    const targets = synced.writtenPaths.map((p) => `${path.basename(path.dirname(p))}/${path.basename(p)}`);
+    console.log(`[WA-Bridge] Auto-synced token config -> ${targets.join(", ")}`);
+  }
+  return currentBridgeToken;
+}
 
 const jidResolver = createJidResolver({
   ttlMs: JID_CACHE_TTL_MS,
@@ -168,6 +184,7 @@ async function startWhatsAppSocket() {
     const { connection, lastDisconnect, qr } = update || {};
     if (qr) {
       terminalDisconnectMessage = "";
+      refreshBridgeTokenAndSync("qr");
       console.log("\n[WA-Bridge] Scan this WhatsApp Linked Devices QR (use a dedicated/spare SIM if available):");
       qrcode.generate(qr, { small: true });
     }
@@ -181,6 +198,7 @@ async function startWhatsAppSocket() {
       terminalDisconnectMessage = "";
       reconnectAttempt = 0;
       selfPhoneMasked = maskPhone(rawAccount);
+      refreshBridgeTokenAndSync("open");
       resolveConnectionWaiters(true);
       console.log(`[WA-Bridge] WhatsApp connected (${selfPhoneMasked})`);
       return;
@@ -271,11 +289,11 @@ async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption }) {
 
 async function main() {
   installSignalLogFilter();
-  const token = loadOrCreateToken(__dirname);
+  const token = refreshBridgeTokenAndSync("startup");
   const bridge = createBridgeServer({
     host: HOST,
     port: PORT,
-    expectedToken: token,
+    expectedToken: () => currentBridgeToken,
     minSendIntervalMs: MIN_SEND_INTERVAL_MS,
     maxQueueDepth: MAX_QUEUE_DEPTH,
     sendTimeoutMs: SEND_TIMEOUT_MS,
