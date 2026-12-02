@@ -610,3 +610,108 @@ test("syncExtensionBridgeConfig writes local extension config cleanly and create
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("urgent 17-tab burst keeps queued jobs alive past 504 timeout and reports sent/failed via authenticated /send-status", async () => {
+  const token = "urgent-burst-17-token-1234567890ab";
+  const sentKeys = [];
+  let active = 0;
+  let maxActive = 0;
+
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    minSendIntervalMs: 5,
+    maxQueueDepth: 20,
+    sendTimeoutMs: 45,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••0001" }),
+    sendImageFn: async (payload) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((r) => setTimeout(r, 20));
+      active -= 1;
+      if (payload.dedupKey === "fail-tab-1") {
+        throw new Error("Simulated recipient socket error");
+      }
+      sentKeys.push(payload.dedupKey);
+      return { messageId: `msg-${sentKeys.length}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+
+  const addr = await bridge.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const qrDataUrl = makeSamplePngDataUrl();
+
+  try {
+    // 1. Auth & validation guards on GET /send-status
+    const unauthStatus = await fetch(`${baseUrl}/send-status?dedupKey=k-1`);
+    assert.equal(unauthStatus.status, 401);
+    const badKeyStatus = await fetch(`${baseUrl}/send-status`, {
+      headers: { "X-TTD-Bridge-Token": token },
+    });
+    assert.equal(badKeyStatus.status, 400);
+    const unknownRes = await fetch(`${baseUrl}/send-status?dedupKey=non-existent`, {
+      headers: { "X-TTD-Bridge-Token": token },
+    });
+    assert.equal(unknownRes.status, 200);
+    assert.equal((await unknownRes.json()).status, "unknown");
+
+    // 2. Blast 17 distinct QR sends at once (<1s burst); later ones return 504 at 45ms
+    const burstReqs = [];
+    for (let i = 1; i <= 17; i += 1) {
+      burstReqs.push(
+        fetch(`${baseUrl}/send-qr`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+          body: JSON.stringify({
+            whatsappNumber: "9876543210",
+            contactPerson: `Profile ${i}`,
+            dedupKey: `burst-key-${i}`,
+            qrDataUrl,
+          }),
+        }),
+      );
+    }
+    const burstResponses = await Promise.all(burstReqs);
+    assert.ok(burstResponses.some((r) => r.status === 200));
+    assert.ok(burstResponses.some((r) => r.status === 504));
+
+    // Mid-drain check on last job (pending or sent, never dropped)
+    const check17Mid = await fetch(`${baseUrl}/send-status?dedupKey=burst-key-17`, {
+      headers: { "X-TTD-Bridge-Token": token },
+    });
+    const midJson = await check17Mid.json();
+    assert.ok(midJson.status === "pending" || midJson.status === "sent");
+
+    // Wait for full 17-item queue to drain (~17 * 25ms = 425ms -> wait 550ms)
+    await new Promise((r) => setTimeout(r, 550));
+    assert.equal(sentKeys.length, 17, "all 17 queued sends must complete 1-by-1 without keep-alive abort");
+    assert.equal(maxActive, 1);
+
+    for (let i = 1; i <= 17; i += 1) {
+      const stRes = await fetch(`${baseUrl}/send-status?dedupKey=burst-key-${i}`, {
+        headers: { "X-TTD-Bridge-Token": token },
+      });
+      const stJson = await stRes.json();
+      assert.equal(stJson.status, "sent");
+      assert.ok(stJson.messageId);
+    }
+
+    // 3. Genuine failure surfaces status: "failed" cleanly via /send-status
+    const failRes = await fetch(`${baseUrl}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ whatsappNumber: "9876543210", contactPerson: "FailTab", dedupKey: "fail-tab-1", qrDataUrl }),
+    });
+    assert.equal(failRes.status, 502);
+    const failStatus = await fetch(`${baseUrl}/send-status?dedupKey=fail-tab-1`, {
+      headers: { "X-TTD-Bridge-Token": token },
+    });
+    const failJson = await failStatus.json();
+    assert.equal(failJson.status, "failed");
+    assert.ok(failJson.error.includes("Simulated recipient socket error"));
+  } finally {
+    await bridge.close();
+  }
+});
