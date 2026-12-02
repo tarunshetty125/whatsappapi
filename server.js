@@ -289,7 +289,7 @@ async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption }) {
 
 async function main() {
   installSignalLogFilter();
-  const token = refreshBridgeTokenAndSync("startup");
+  refreshBridgeTokenAndSync("startup");
   const bridge = createBridgeServer({
     host: HOST,
     port: PORT,
@@ -309,11 +309,11 @@ async function main() {
   await bridge.listen();
   console.log("=========================================================");
   console.log(`TTD WhatsApp Bridge listening on http://${HOST}:${PORT}`);
-  console.log(`X-TTD-Bridge-Token: ${token}`);
+  console.log("Bridge token loaded from local secure configuration.");
   console.log(
     `Queue pacing: ${MIN_SEND_INTERVAL_MS}ms | Send timeout: ${SEND_TIMEOUT_MS}ms | JID cache TTL: ${Math.round(JID_CACHE_TTL_MS / 3600000)}h`,
   );
-  console.log("(Paste this token once into Chrome Extension Bridge Settings)");
+  console.log("The paired extension config is synced locally when available.");
   console.log("=========================================================");
 
   await startWhatsAppSocket();

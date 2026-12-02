@@ -26,6 +26,16 @@ function makeSamplePngDataUrl() {
   return `data:image/png;base64,${bytes.toString("base64")}`;
 }
 
+test("server startup never writes the bridge token to console output", () => {
+  const serverSource = fs.readFileSync(path.join(__dirname, "..", "server.js"), "utf8");
+  assert.equal(
+    /X-TTD-Bridge-Token:\s*\$\{[^}]*token[^}]*\}/.test(serverSource),
+    false,
+    "startup logging must not interpolate the secret bridge token",
+  );
+  assert.ok(serverSource.includes("Bridge token loaded from local secure configuration."));
+});
+
 test("normalizeWhatsappNumber auto-prefixes 91 for 10-digit Indian numbers and preserves explicit country codes", () => {
   assert.equal(normalizeWhatsappNumber("9876543210"), "919876543210");
   assert.equal(normalizeWhatsappNumber("98765-43210"), "919876543210");
