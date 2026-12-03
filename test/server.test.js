@@ -19,6 +19,8 @@ const {
   createJidResolver,
   classifyDisconnectReason,
   computeReconnectDelayMs,
+  formatBufferedTimerText,
+  buildCaption,
 } = require("../lib/bridge-core");
 
 function makeSamplePngDataUrl() {
@@ -189,14 +191,17 @@ test("bridge rejects unauthenticated requests, rejects invalid PNGs, deduplicate
     assert.equal(j2.duplicate, true);
     assert.equal(sentCalls.length, 1);
     assert.equal(sentCalls[0].jid, "919876543210@s.whatsapp.net");
-    assert.ok(sentCalls[0].caption.includes("*TARUN SHETTY'S TTD PAYMENT*"));
-    assert.ok(sentCalls[0].caption.includes("Service: Special Entry Darshan"));
-    assert.ok(sentCalls[0].caption.includes("Date & Slot: 15 Dec 2026 • 09:00 AM"));
-    assert.ok(sentCalls[0].caption.includes("Ticket ID: #5677381"));
-    assert.ok(sentCalls[0].caption.includes("Pilgrims (2): Ravi Kumar, Sita Devi"));
-    assert.ok(sentCalls[0].caption.includes("Amount: ₹250.00"));
-    assert.ok(sentCalls[0].caption.includes("Time Left: Approve payment within 08:57 mins"));
-    assert.ok(sentCalls[0].caption.includes("Payee: Tirumala Tirupati Devasthanams (Official UPI)"));
+    assert.ok(sentCalls[0].caption.includes("🛕 *TARUN SHETTY — TTD PAYMENT*"));
+    assert.ok(sentCalls[0].caption.includes("💰 Amount: *₹250.00*"));
+    assert.ok(sentCalls[0].caption.includes("⏳ *Approve payment within 06:27 mins*"));
+    assert.ok(!sentCalls[0].caption.includes("08:57"), "WhatsApp caption timer must subtract 2.5 mins buffer");
+    assert.ok(sentCalls[0].caption.includes("📌 Service: *Special Entry Darshan*"));
+    assert.ok(sentCalls[0].caption.includes("📅 Slot: *15 Dec 2026 • 09:00 AM*"));
+    assert.ok(sentCalls[0].caption.includes("🎫 Ticket ID: `#5677381`"));
+    assert.ok(sentCalls[0].caption.includes("👥 Pilgrims (2): Ravi Kumar, Sita Devi"));
+    assert.ok(sentCalls[0].caption.includes("> 🏛️ _Tirumala Tirupati Devasthanams_"));
+    assert.ok(sentCalls[0].caption.includes("> _Official UPI • Scan or upload QR in GPay / PhonePe_"));
+    assert.ok(!sentCalls[0].caption.includes("━━━"), "mobile template must avoid wide divider lines that wrap on phones");
 
     // 6. Repeat post-completion request with same dedupKey also blocked from double send
     const r3 = await fetch(`${baseUrl}/send-qr`, {
@@ -724,4 +729,20 @@ test("urgent 17-tab burst keeps queued jobs alive past 504 timeout and reports s
   } finally {
     await bridge.close();
   }
+});
+
+test("formatBufferedTimerText subtracts 2.5 minutes for WhatsApp caption only and guards low remaining times", () => {
+  assert.equal(formatBufferedTimerText("Approve payment within 09:56 mins"), "Approve payment within 07:26 mins");
+  assert.equal(formatBufferedTimerText("Approve payment within 08:57 mins"), "Approve payment within 06:27 mins");
+  assert.equal(formatBufferedTimerText("09:56 mins"), "07:26 mins");
+  assert.equal(formatBufferedTimerText("Approve payment within 03:00 mins"), "Approve payment within 00:30 mins");
+  assert.equal(formatBufferedTimerText("Approve payment within 02:30 mins"), "Approve payment immediately");
+  assert.equal(formatBufferedTimerText("Approve payment within 01:15 mins"), "Approve payment immediately");
+
+  const caption = buildCaption({
+    contactPerson: "Tarun Shetty",
+    amountText: "₹250.00",
+    timerText: "Approve payment within 09:56 mins",
+  });
+  assert.ok(caption.includes("⏳ *Approve payment within 07:26 mins*"));
 });
