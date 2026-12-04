@@ -1,5 +1,7 @@
 node_modules/
 auth_info/
 .bridge-token
+.booking-log-dedup.json
+logs/
 .DS_Store
 *.log

@@ -27,7 +27,14 @@ const {
   parseInrMinorUnits,
   validateVerifiedUpiPayUrl,
   extractVerifiedUpiPayUrlFromPng,
+  parseAndValidateBookingLogRequest,
 } = require("../lib/bridge-core");
+const {
+  CSV_HEADERS,
+  escapeCsvCell,
+  buildBookingDedupKey,
+  createBookingCsvLogger,
+} = require("../lib/booking-log");
 
 function makeSamplePngDataUrl() {
   const bytes = Buffer.concat([PNG_MAGIC, Buffer.from("TEST_QR_PNG_DATA")]);
@@ -821,4 +828,179 @@ test("formatBufferedTimerText subtracts 2.5 minutes for WhatsApp caption only an
     timerText: "Approve payment within 09:56 mins",
   });
   assert.ok(caption.includes("Pay within: 07:26 mins"));
+});
+
+test("booking CSV logger enforces auth, formula escaping, STATUS:SERVICE:ID dedup, route-only paths, and zero PII columns", async () => {
+  assert.equal(escapeCsvCell('=1+1'), "'=1+1");
+  assert.equal(escapeCsvCell('+cmd'), "'+cmd");
+  assert.equal(escapeCsvCell('-cmd'), "'-cmd");
+  assert.equal(escapeCsvCell('@SUM(A1)'), "'@SUM(A1)");
+  assert.equal(escapeCsvCell('Hello, "World"'), '"Hello, ""World"""');
+  assert.equal(CSV_HEADERS.length, 10);
+  assert.equal(CSV_HEADERS.join(","), "Recorded At,Status,Service,Booking Ref,Ticket ID,Amount,Txn DateTime,Slot Date,Slot Time,Route Path");
+
+  assert.equal(
+    buildBookingDedupKey({ status: "success", service: "Arjitha Seva", bookingRefNo: "AS22092601862293" }),
+    "SUCCESS:ARJITHA:AS22092601862293",
+  );
+  assert.notEqual(
+    buildBookingDedupKey({ status: "success", service: "SED", ticketId: "123456" }),
+    buildBookingDedupKey({ status: "success", service: "APD", ticketId: "123456" }),
+  );
+  assert.throws(() => buildBookingDedupKey({ status: "SUCCESS", service: "SED" }), /bookingRefNo or ticketId/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-booking-csv-"));
+  const fixedNow = new Date(2026, 11, 4, 17, 15, 0).getTime();
+  const loggedMsgs = [];
+  const token = "booking-csv-bridge-token-1234567890";
+
+  const createLogger = () =>
+    createBookingCsvLogger({
+      baseDir: tmpDir,
+      nowFn: () => fixedNow,
+      logger: { log: (m) => loggedMsgs.push(m), warn: (m) => loggedMsgs.push(m) },
+    });
+
+  let bookingLogger = createLogger();
+  let bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    sendImageFn: async () => ({ messageId: "unused" }),
+    logBookingFn: (entry) => bookingLogger.logBooking(entry),
+    logger: { log() {}, warn() {} },
+  });
+
+  try {
+    const addr = await bridge.listen();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // 1. Auth + Origin + validation checks
+    const noAuth = await fetch(`${baseUrl}/log-booking`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "SUCCESS", service: "SED", bookingRefNo: "IDJ30112621366360" }),
+    });
+    assert.equal(noAuth.status, 401);
+
+    const badOrigin = await fetch(`${baseUrl}/log-booking`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token, Origin: "https://evil.example" },
+      body: JSON.stringify({ status: "SUCCESS", service: "SED", bookingRefNo: "IDJ30112621366360" }),
+    });
+    assert.equal(badOrigin.status, 403);
+
+    const noId = await fetch(`${baseUrl}/log-booking`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ status: "SUCCESS", service: "SED" }),
+    });
+    assert.equal(noId.status, 400);
+
+    // Query params stripped + accidental PII keys ignored by validator
+    const validated = parseAndValidateBookingLogRequest({
+      status: "success",
+      service: "Arjitha Seva",
+      bookingRefNo: "AS22092601862293",
+      ticketId: "5683944",
+      routePath: "https://ttdevasthanams.ap.gov.in/arjitha-seva/slot-booking?section=booking-details&authtoken=secret",
+      whatsappNumber: "919876543210",
+      contactPerson: "Secret Contact",
+      pilgrimNames: "Secret Pilgrim",
+    });
+    assert.equal(validated.routePath, "/arjitha-seva/slot-booking");
+    assert.equal("whatsappNumber" in validated, false);
+    assert.equal("contactPerson" in validated, false);
+
+    // 2. PENDING followed by reload (dedup) followed by SUCCESS transition
+    const postLog = (payload) =>
+      fetch(`${baseUrl}/log-booking`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+        body: JSON.stringify(payload),
+      });
+
+    const p1 = await postLog({
+      status: "PENDING",
+      service: "SED",
+      bookingRefNo: "IDJ30112621366360",
+      ticketId: "118282111",
+      amountText: "₹600",
+      routePath: "/booking-details?authtoken=MUST_NOT_APPEAR",
+    });
+    assert.equal(p1.status, 200);
+    assert.equal((await p1.json()).duplicate, false);
+
+    const p1Dup = await postLog({
+      status: "PENDING",
+      service: "SED",
+      bookingRefNo: "IDJ30112621366360",
+      ticketId: "118282111",
+      routePath: "/booking-details",
+    });
+    assert.equal((await p1Dup.json()).duplicate, true);
+
+    const s1 = await postLog({
+      status: "SUCCESS",
+      service: "SED",
+      bookingRefNo: "IDJ30112621366360",
+      ticketId: "118282111",
+      amountText: "₹600",
+      txnDateTime: "30/11/2026 10:04 am",
+      slotDate: "24 Dec 2026",
+      slotTime: "02:00 PM",
+      routePath: "/booking-details?user_id=999&authtoken=SECRET",
+    });
+    const s1Json = await s1.json();
+    assert.equal(s1Json.duplicate, false);
+    assert.equal(s1Json.fileName, "bookings-2026-12-04.csv");
+
+    // Same ticket ID under different service (APD vs SED) is NOT suppressed
+    const apd = await postLog({
+      status: "SUCCESS",
+      service: "Angapradakshinam (APD)",
+      ticketId: "118282111",
+      amountText: "₹0",
+      routePath: "/apd/receipt?ticket_id=118282111",
+    });
+    assert.equal((await apd.json()).duplicate, false);
+
+    // 3. Survives bridge restart via .booking-log-dedup.json
+    await bridge.close();
+    bookingLogger = createLogger();
+    bridge = createBridgeServer({
+      host: "127.0.0.1",
+      port: 0,
+      expectedToken: token,
+      sendImageFn: async () => ({ messageId: "unused" }),
+      logBookingFn: (entry) => bookingLogger.logBooking(entry),
+      logger: { log() {}, warn() {} },
+    });
+    const addr2 = await bridge.listen();
+    const afterRestart = await fetch(`http://127.0.0.1:${addr2.port}/log-booking`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({
+        status: "SUCCESS",
+        service: "SED",
+        bookingRefNo: "IDJ30112621366360",
+        ticketId: "118282111",
+        routePath: "/booking-details",
+      }),
+    });
+    assert.equal((await afterRestart.json()).duplicate, true);
+
+    const csvPath = path.join(tmpDir, "logs", "bookings-2026-12-04.csv");
+    const csvContent = fs.readFileSync(csvPath, "utf8");
+    assert.ok(csvContent.startsWith("\uFEFFRecorded At,Status,Service,Booking Ref,Ticket ID,Amount,Txn DateTime,Slot Date,Slot Time,Route Path\n"));
+    const lines = csvContent.replace(/^\uFEFF/, "").trim().split("\n");
+    assert.equal(lines.length, 4, "header + 3 unique events (PENDING SED, SUCCESS SED, SUCCESS APD)");
+    assert.ok(!csvContent.includes("MUST_NOT_APPEAR"));
+    assert.ok(!csvContent.includes("SECRET"));
+    assert.ok(!csvContent.includes("ticket_id="));
+    assert.ok(loggedMsgs.every((m) => !m.includes("IDJ30112621366360")), "logs must mask booking refs");
+  } finally {
+    await bridge.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -12,6 +12,7 @@ const {
   classifyDisconnectReason,
   computeReconnectDelayMs,
 } = require("./lib/bridge-core");
+const { createBookingCsvLogger } = require("./lib/booking-log");
 
 function readIntEnv(name, fallback, min = 0, max = 86400000) {
   const raw = process.env[name];
@@ -290,6 +291,7 @@ async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption }) {
 async function main() {
   installSignalLogFilter();
   refreshBridgeTokenAndSync("startup");
+  const bookingLogger = createBookingCsvLogger({ baseDir: __dirname, logger: console });
   const bridge = createBridgeServer({
     host: HOST,
     port: PORT,
@@ -304,6 +306,7 @@ async function main() {
     }),
     waitForConnectionFn: () => waitForConnectedSocket(RECONNECT_GRACE_MS),
     sendImageFn: sendQrImage,
+    logBookingFn: (entry) => bookingLogger.logBooking(entry),
   });
 
   await bridge.listen();
@@ -313,6 +316,7 @@ async function main() {
   console.log(
     `Queue pacing: ${MIN_SEND_INTERVAL_MS}ms | Send timeout: ${SEND_TIMEOUT_MS}ms | JID cache TTL: ${Math.round(JID_CACHE_TTL_MS / 3600000)}h`,
   );
+  console.log("Shared booking CSV log: logs/bookings-YYYY-MM-DD.csv");
   console.log("The paired extension config is synced locally when available.");
   console.log("=========================================================");
 
