@@ -4,6 +4,9 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const QRCode = require("qrcode-terminal/vendor/QRCode");
+const QRErrorCorrectLevel = require("qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel");
+const { PNG } = require("pngjs");
 const {
   PNG_MAGIC,
   normalizeWhatsappNumber,
@@ -21,11 +24,44 @@ const {
   computeReconnectDelayMs,
   formatBufferedTimerText,
   buildCaption,
+  parseInrMinorUnits,
+  validateVerifiedUpiPayUrl,
+  extractVerifiedUpiPayUrlFromPng,
 } = require("../lib/bridge-core");
 
 function makeSamplePngDataUrl() {
   const bytes = Buffer.concat([PNG_MAGIC, Buffer.from("TEST_QR_PNG_DATA")]);
   return `data:image/png;base64,${bytes.toString("base64")}`;
+}
+
+function makeQrPngBuffer(text) {
+  const qr = new QRCode(-1, QRErrorCorrectLevel.M);
+  qr.addData(text);
+  qr.make();
+
+  const border = 4;
+  const scale = 8;
+  const modules = qr.getModuleCount();
+  const size = (modules + border * 2) * scale;
+  const png = new PNG({ width: size, height: size });
+
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const moduleX = Math.floor(x / scale) - border;
+      const moduleY = Math.floor(y / scale) - border;
+      const dark = moduleX >= 0 && moduleY >= 0 && moduleX < modules && moduleY < modules
+        ? qr.modules[moduleY][moduleX]
+        : false;
+      const value = dark ? 0 : 255;
+      const offset = (y * size + x) * 4;
+      png.data[offset] = value;
+      png.data[offset + 1] = value;
+      png.data[offset + 2] = value;
+      png.data[offset + 3] = 255;
+    }
+  }
+
+  return PNG.sync.write(png);
 }
 
 test("server startup never writes the bridge token to console output", () => {
@@ -149,7 +185,8 @@ test("bridge rejects unauthenticated requests, rejects invalid PNGs, deduplicate
     assert.equal(badImg.status, 400);
 
     // 5. Concurrent sends for same payment session dedupKey only deliver once
-    const qrDataUrl = makeSamplePngDataUrl();
+    const qrIntent = "upi://pay?pa=ttd.official%40bank&pn=Tirumala%20Tirupati%20Devasthanams&am=250.00&cu=INR&tr=TTD2600002";
+    const qrDataUrl = `data:image/png;base64,${makeQrPngBuffer(qrIntent).toString("base64")}`;
     const [r1, r2] = await Promise.all([
       fetch(`${baseUrl}/send-qr`, {
         method: "POST",
@@ -200,7 +237,8 @@ test("bridge rejects unauthenticated requests, rejects invalid PNGs, deduplicate
     assert.ok(sentCalls[0].caption.includes("🎫 Ticket ID: `#5677381`"));
     assert.ok(sentCalls[0].caption.includes("👥 Pilgrims (2): Ravi Kumar, Sita Devi"));
     assert.ok(sentCalls[0].caption.includes("> 🏛️ _Tirumala Tirupati Devasthanams_"));
-    assert.ok(sentCalls[0].caption.includes("> _Official UPI • Scan or upload QR in GPay / PhonePe_"));
+    assert.ok(sentCalls[0].caption.includes("> _Tap the verified official UPI link below, or scan the QR in any UPI app:_"));
+    assert.ok(sentCalls[0].caption.includes(qrIntent), "the image and the caption must carry the exact same verified QR intent");
     assert.ok(!sentCalls[0].caption.includes("━━━"), "mobile template must avoid wide divider lines that wrap on phones");
 
     // 6. Repeat post-completion request with same dedupKey also blocked from double send
@@ -234,6 +272,41 @@ test("decodePngDataUrl enforces PNG size and header signature", () => {
   assert.throws(() => decodePngDataUrl("data:image/png;base64,Tm90QVBORw=="), /buffer size/);
   const fakePng = Buffer.from("NotAPNGPayloadHeader1234").toString("base64");
   assert.throws(() => decodePngDataUrl(`data:image/png;base64,${fakePng}`), /PNG header/);
+});
+
+test("verified UPI link is accepted only when it is a standard pay intent with the QR's exact amount", () => {
+  const intent = "upi://pay?pa=ttd.official%40bank&pn=Tirumala%20Tirupati%20Devasthanams&am=600.00&cu=INR&tr=TTD2600001";
+  const qrPng = makeQrPngBuffer(intent);
+  assert.equal(parseInrMinorUnits("₹600.00"), 60000);
+  assert.equal(validateVerifiedUpiPayUrl(intent, "₹600.00"), intent);
+  assert.equal(validateVerifiedUpiPayUrl(intent, "₹300.00"), null, "amount mismatch must fail closed");
+  assert.equal(validateVerifiedUpiPayUrl(intent.replace("upi://pay", "https://pay.example"), "₹600.00"), null);
+  assert.equal(validateVerifiedUpiPayUrl(intent.replace("tr=TTD2600001", ""), "₹600.00"), null);
+  assert.equal(extractVerifiedUpiPayUrlFromPng(qrPng, "₹600.00"), intent, "the caption link must be recovered from the same sent QR PNG");
+  assert.equal(extractVerifiedUpiPayUrlFromPng(qrPng, "₹300.00"), null, "a QR amount mismatch must not add a link");
+  assert.equal(extractVerifiedUpiPayUrlFromPng(Buffer.concat([PNG_MAGIC, Buffer.from("not a real QR")]), "₹600.00"), null);
+
+  const caption = buildCaption({ amountText: "₹600.00", verifiedUpiPayUrl: intent });
+  assert.ok(caption.includes(intent), "only a verified exact intent is added to WhatsApp caption");
+  assert.ok(caption.includes("Tap the verified official UPI link"));
+
+  const longCaption = buildCaption({
+    contactPerson: "A".repeat(80),
+    amountText: "₹600.00",
+    timerText: "Approve payment within 09:59 mins",
+    paymentDetails: {
+      serviceLabel: "S".repeat(80),
+      dateLabel: "D".repeat(40),
+      slotLabel: "L".repeat(40),
+      ticketId: "T".repeat(40),
+      pilgrimCount: 6,
+      pilgrimNames: "P".repeat(140),
+      addonsText: "A".repeat(60),
+    },
+    verifiedUpiPayUrl: intent,
+  });
+  assert.ok(longCaption.length <= 1024, "caption must stay within WhatsApp's safe caption budget");
+  assert.ok(longCaption.endsWith(intent), "caption truncation must never split or drop the verified UPI link");
 });
 
 test("createMemoryCacheStore supports Baileys CacheStore API with TTL and bounded capacity", async () => {
