@@ -228,18 +228,20 @@ test("bridge rejects unauthenticated requests, rejects invalid PNGs, deduplicate
     assert.equal(j2.duplicate, true);
     assert.equal(sentCalls.length, 1);
     assert.equal(sentCalls[0].jid, "919876543210@s.whatsapp.net");
-    assert.ok(sentCalls[0].caption.includes("🛕 *TARUN SHETTY — TTD PAYMENT*"));
-    assert.ok(sentCalls[0].caption.includes("💰 Amount: *₹250.00*"));
-    assert.ok(sentCalls[0].caption.includes("⏳ *Approve payment within 06:27 mins*"));
+    assert.ok(sentCalls[0].caption.includes("🧾 *TTD PAYMENT RECEIPT*"));
+    assert.ok(sentCalls[0].caption.includes("_Tirumala Tirupati Devasthanams_"));
+    assert.ok(sentCalls[0].caption.includes("🎫 *Ticket:* `#5677381`"));
+    assert.ok(sentCalls[0].caption.includes("📅 *Slot:* 15 Dec 2026 • 09:00 AM"));
+    assert.ok(sentCalls[0].caption.includes("👤 *Customer:* Tarun Shetty"));
+    assert.ok(sentCalls[0].caption.includes("🛕 *Service:* Special Entry Darshan (×2)"));
+    assert.ok(sentCalls[0].caption.includes("👥 *Pilgrims (2):* Ravi Kumar, Sita Devi"));
+    assert.ok(sentCalls[0].caption.includes("💰 *TOTAL: ₹250.00*"));
+    assert.ok(sentCalls[0].caption.includes("⏳ *Pay within: 06:27 mins*"));
     assert.ok(!sentCalls[0].caption.includes("08:57"), "WhatsApp caption timer must subtract 2.5 mins buffer");
-    assert.ok(sentCalls[0].caption.includes("📌 Service: *Special Entry Darshan*"));
-    assert.ok(sentCalls[0].caption.includes("📅 Slot: *15 Dec 2026 • 09:00 AM*"));
-    assert.ok(sentCalls[0].caption.includes("🎫 Ticket ID: `#5677381`"));
-    assert.ok(sentCalls[0].caption.includes("👥 Pilgrims (2): Ravi Kumar, Sita Devi"));
-    assert.ok(sentCalls[0].caption.includes("> 🏛️ _Tirumala Tirupati Devasthanams_"));
-    assert.ok(sentCalls[0].caption.includes("> _Tap the verified official UPI link below, or scan the QR in any UPI app:_"));
+    assert.ok(sentCalls[0].caption.includes("> _Pay via Official UPI — Tap link below or scan QR:_"));
     assert.ok(sentCalls[0].caption.includes(qrIntent), "the image and the caption must carry the exact same verified QR intent");
-    assert.ok(!sentCalls[0].caption.includes("━━━"), "mobile template must avoid wide divider lines that wrap on phones");
+    assert.ok(!sentCalls[0].caption.includes("┌"), "must avoid fragile ASCII boxes that wrap on mobile Android");
+    assert.ok(!sentCalls[0].caption.includes("│"), "must avoid right-edge borders that misalign on proportional mobile fonts");
 
     // 6. Repeat post-completion request with same dedupKey also blocked from double send
     const r3 = await fetch(`${baseUrl}/send-qr`, {
@@ -288,7 +290,8 @@ test("verified UPI link is accepted only when it is a standard pay intent with t
 
   const caption = buildCaption({ amountText: "₹600.00", verifiedUpiPayUrl: intent });
   assert.ok(caption.includes(intent), "only a verified exact intent is added to WhatsApp caption");
-  assert.ok(caption.includes("Tap the verified official UPI link"));
+  assert.ok(caption.includes("Tap link below or scan QR"));
+  assert.ok(caption.endsWith(intent), "verified UPI link must sit cleanly at the end outside fences");
 
   const longCaption = buildCaption({
     contactPerson: "A".repeat(80),
@@ -817,5 +820,5 @@ test("formatBufferedTimerText subtracts 2.5 minutes for WhatsApp caption only an
     amountText: "₹250.00",
     timerText: "Approve payment within 09:56 mins",
   });
-  assert.ok(caption.includes("⏳ *Approve payment within 07:26 mins*"));
+  assert.ok(caption.includes("Pay within: 07:26 mins"));
 });
