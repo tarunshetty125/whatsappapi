@@ -1004,3 +1004,81 @@ test("booking CSV logger enforces auth, formula escaping, STATUS:SERVICE:ID dedu
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("stalled sendImageFn times out after sendExecutionTimeoutMs, marks failed, and unblocks queued tabs without auto-resending", async () => {
+  const token = "stalled-send-token-1234567890abcdef";
+  let hungCalls = 0;
+  let nextCalls = 0;
+  let unhandledErrors = 0;
+  const onUnhandled = () => {
+    unhandledErrors += 1;
+  };
+  process.on("unhandledRejection", onUnhandled);
+
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    minSendIntervalMs: 5,
+    maxQueueDepth: 5,
+    sendTimeoutMs: 60,
+    // Verify execution timeout clamps cleanly above sendTimeoutMs when smaller
+    sendExecutionTimeoutMs: 30,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••0001" }),
+    sendImageFn: async (payload) => {
+      if (payload.dedupKey === "k-hung") {
+        hungCalls += 1;
+        return new Promise((_, reject) => {
+          // Rejects after execution deadline to verify no unhandledRejection crash
+          setTimeout(() => reject(new Error("late socket rejection")), 160);
+        });
+      }
+      nextCalls += 1;
+      return { messageId: "msg-unblocked" };
+    },
+    logger: { log() {}, warn() {} },
+  });
+
+  const addr = await bridge.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const qrDataUrl = makeSamplePngDataUrl();
+
+  try {
+    const [hungRes, nextRes] = await Promise.all([
+      fetch(`${baseUrl}/send-qr`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+        body: JSON.stringify({ whatsappNumber: "9876543210", contactPerson: "Tab1", dedupKey: "k-hung", qrDataUrl }),
+      }),
+      fetch(`${baseUrl}/send-qr`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+        body: JSON.stringify({ whatsappNumber: "9876543211", contactPerson: "Tab2", dedupKey: "k-next", qrDataUrl }),
+      }),
+    ]);
+
+    assert.equal(hungRes.status, 504);
+    assert.equal(nextRes.status, 504);
+
+    // Wait past both clamped execution timeout (~61ms) and late socket rejection (160ms)
+    await new Promise((r) => setTimeout(r, 240));
+
+    const hungStatus = await (
+      await fetch(`${baseUrl}/send-status?dedupKey=k-hung`, { headers: { "X-TTD-Bridge-Token": token } })
+    ).json();
+    const nextStatus = await (
+      await fetch(`${baseUrl}/send-status?dedupKey=k-next`, { headers: { "X-TTD-Bridge-Token": token } })
+    ).json();
+
+    assert.equal(hungCalls, 1, "hung send must never auto-retry");
+    assert.equal(hungStatus.status, "failed");
+    assert.ok(String(hungStatus.error || "").includes("check WhatsApp"), `got error: ${hungStatus.error}`);
+    assert.equal(nextCalls, 1, "queued tab behind hung send must drain once execution deadline fires");
+    assert.equal(nextStatus.status, "sent");
+    assert.equal(nextStatus.messageId, "msg-unblocked");
+    assert.equal(unhandledErrors, 0, "late rejection after execution deadline must not emit unhandledRejection");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    await bridge.close();
+  }
+});

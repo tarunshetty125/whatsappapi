@@ -9,6 +9,7 @@ const {
   createMemoryCacheStore,
   createSentMessageStore,
   createJidResolver,
+  withTimeout,
   classifyDisconnectReason,
   computeReconnectDelayMs,
 } = require("./lib/bridge-core");
@@ -28,6 +29,15 @@ const AUTH_DIR = path.join(__dirname, "auth_info");
 const MIN_SEND_INTERVAL_MS = readIntEnv("TTD_BRIDGE_MIN_SEND_INTERVAL_MS", 350, 0, 15000);
 const JID_CACHE_TTL_MS = readIntEnv("TTD_BRIDGE_JID_CACHE_TTL_MS", 21600000, 1000, 7 * 24 * 60 * 60 * 1000);
 const SEND_TIMEOUT_MS = readIntEnv("TTD_BRIDGE_SEND_TIMEOUT_MS", 8000, 500, 60000);
+const SEND_EXECUTION_TIMEOUT_MS = Math.max(
+  SEND_TIMEOUT_MS + 2000,
+  readIntEnv(
+    "TTD_BRIDGE_SEND_EXECUTION_TIMEOUT_MS",
+    Math.max(SEND_TIMEOUT_MS + 10000, 25000),
+    1000,
+    120000,
+  ),
+);
 const RECONNECT_GRACE_MS = readIntEnv("TTD_BRIDGE_RECONNECT_GRACE_MS", 2000, 0, 10000);
 const MAX_QUEUE_DEPTH = readIntEnv("TTD_BRIDGE_MAX_QUEUE_DEPTH", 20, 1, 200);
 const MEDIA_UPLOAD_TIMEOUT_MS = Math.min(SEND_TIMEOUT_MS, 6000);
@@ -257,17 +267,27 @@ async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption }) {
 
   // Safeguard 1: Once sendMessage dispatch begins, never auto-resend on error/timeout.
   try {
-    const sent = await activeSocket.sendMessage(
-      targetJid,
-      {
-        image: pngBuffer,
-        mimetype: "image/png",
-        caption,
-      },
-      {
-        mediaUploadTimeoutMs: MEDIA_UPLOAD_TIMEOUT_MS,
-        ...(attemptMessageId ? { messageId: attemptMessageId } : {}),
-      },
+    const rawSendPromise = Promise.resolve().then(() =>
+      activeSocket.sendMessage(
+        targetJid,
+        {
+          image: pngBuffer,
+          mimetype: "image/png",
+          caption,
+        },
+        {
+          mediaUploadTimeoutMs: MEDIA_UPLOAD_TIMEOUT_MS,
+          ...(attemptMessageId ? { messageId: attemptMessageId } : {}),
+        },
+      ),
+    );
+    rawSendPromise.catch(() => {});
+    const socketDeadlineMs = Math.max(1000, SEND_EXECUTION_TIMEOUT_MS - 1000);
+    const sent = await withTimeout(
+      rawSendPromise,
+      socketDeadlineMs,
+      "WhatsApp send timed out — check WhatsApp before retrying",
+      "ESENDEXECUTIONTIMEOUT",
     );
     sentMessageStore.remember(sent);
     return { messageId: sent?.key?.id || attemptMessageId || null };
@@ -299,6 +319,7 @@ async function main() {
     minSendIntervalMs: MIN_SEND_INTERVAL_MS,
     maxQueueDepth: MAX_QUEUE_DEPTH,
     sendTimeoutMs: SEND_TIMEOUT_MS,
+    sendExecutionTimeoutMs: SEND_EXECUTION_TIMEOUT_MS,
     getSocketState: () => ({
       connected: isConnected,
       selfPhoneMasked,
