@@ -1,14 +1,9 @@
+Yes—what you have right now is already simple, clean, and good as-is (no extra scripts needed):
+
+Bridge & Extension stay lightweight: No extra endpoints or moving parts, and all 18/18 bridge tests + 23/23 extension tests pass cleanly on main.
+Daily start:
+bash
 cd "/Users/tarunshetty/Desktop/parakeetai/ttd-whatsapp-bridge" && npm start
-
-
-
-To switch numbers or scan a fresh WhatsApp Linked Devices QR:
-
-1. In your bridge Terminal, press **`Ctrl+C`**.
-2. Delete only `auth_info/` and restart:
-   ```bash
-   cd "/Users/tarunshetty/Desktop/parakeetai/ttd-whatsapp-bridge" && rm -rf auth_info && npm start
-   ```
-3. A fresh QR will print in Terminal — scan it on the phone/SIM you want under **WhatsApp → Linked Devices → Link a Device** *(you can also remove the old `Mac OS (Chrome)` device from your previous phone's Linked Devices list)*.
-
-**Good part:** `.bridge-token` stays untouched when you delete `auth_info/`, so your `X-TTD-Bridge-Token` in all Chrome profiles stays the exact same (no re-pasting needed).
+Switch / re-login WhatsApp anytime: Press Ctrl+C, clear auth_info/, and start again (.bridge-token stays untouched, so Chrome profiles don’t need changes):
+bash
+cd "/Users/tarunshetty/Desktop/parakeetai/ttd-whatsapp-bridge" && rm -rf auth_info && npm start
