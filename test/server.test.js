@@ -1010,6 +1010,12 @@ test("stalled sendImageFn times out after sendExecutionTimeoutMs, marks failed, 
   let hungCalls = 0;
   let nextCalls = 0;
   let unhandledErrors = 0;
+  let triggerLateReject = null;
+  let resolveHungStarted = null;
+  const hungStarted = new Promise((resolve) => {
+    resolveHungStarted = resolve;
+  });
+  const order = [];
   const onUnhandled = () => {
     unhandledErrors += 1;
   };
@@ -1021,19 +1027,23 @@ test("stalled sendImageFn times out after sendExecutionTimeoutMs, marks failed, 
     expectedToken: token,
     minSendIntervalMs: 5,
     maxQueueDepth: 5,
-    sendTimeoutMs: 60,
-    // Verify execution timeout clamps cleanly above sendTimeoutMs when smaller
-    sendExecutionTimeoutMs: 30,
+    sendTimeoutMs: 50,
+    sendExecutionTimeoutMs: 110,
     getSocketState: () => ({ connected: true, selfPhoneMasked: "••••0001" }),
     sendImageFn: async (payload) => {
       if (payload.dedupKey === "k-hung") {
         hungCalls += 1;
+        order.push("hung-started");
+        resolveHungStarted();
         return new Promise((_, reject) => {
-          // Rejects after execution deadline to verify no unhandledRejection crash
-          setTimeout(() => reject(new Error("late socket rejection")), 160);
+          triggerLateReject = () => {
+            order.push("hung-late-rejected");
+            reject(new Error("late socket rejection"));
+          };
         });
       }
       nextCalls += 1;
+      order.push("next-sent");
       return { messageId: "msg-unblocked" };
     },
     logger: { log() {}, warn() {} },
@@ -1044,39 +1054,81 @@ test("stalled sendImageFn times out after sendExecutionTimeoutMs, marks failed, 
   const qrDataUrl = makeSamplePngDataUrl();
 
   try {
-    const [hungRes, nextRes] = await Promise.all([
-      fetch(`${baseUrl}/send-qr`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
-        body: JSON.stringify({ whatsappNumber: "9876543210", contactPerson: "Tab1", dedupKey: "k-hung", qrDataUrl }),
-      }),
-      fetch(`${baseUrl}/send-qr`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
-        body: JSON.stringify({ whatsappNumber: "9876543211", contactPerson: "Tab2", dedupKey: "k-next", qrDataUrl }),
-      }),
-    ]);
+    // Post k-hung first and await hungStarted barrier before posting k-next
+    const hungReq = fetch(`${baseUrl}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ whatsappNumber: "9876543210", contactPerson: "Tab1", dedupKey: "k-hung", qrDataUrl }),
+    });
+    await hungStarted;
+    const nextReq = fetch(`${baseUrl}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ whatsappNumber: "9876543211", contactPerson: "Tab2", dedupKey: "k-next", qrDataUrl }),
+    });
 
+    const [hungRes, nextRes] = await Promise.all([hungReq, nextReq]);
     assert.equal(hungRes.status, 504);
     assert.equal(nextRes.status, 504);
 
-    // Wait past both clamped execution timeout (~61ms) and late socket rejection (160ms)
-    await new Promise((r) => setTimeout(r, 240));
+    // Wait past execution timeout (110ms) BEFORE triggering k-hung's late rejection
+    await new Promise((r) => setTimeout(r, 100));
 
-    const hungStatus = await (
+    const hungStatusBeforeReject = await (
       await fetch(`${baseUrl}/send-status?dedupKey=k-hung`, { headers: { "X-TTD-Bridge-Token": token } })
     ).json();
-    const nextStatus = await (
+    const nextStatusBeforeReject = await (
       await fetch(`${baseUrl}/send-status?dedupKey=k-next`, { headers: { "X-TTD-Bridge-Token": token } })
     ).json();
 
     assert.equal(hungCalls, 1, "hung send must never auto-retry");
-    assert.equal(hungStatus.status, "failed");
-    assert.ok(String(hungStatus.error || "").includes("check WhatsApp"), `got error: ${hungStatus.error}`);
-    assert.equal(nextCalls, 1, "queued tab behind hung send must drain once execution deadline fires");
-    assert.equal(nextStatus.status, "sent");
-    assert.equal(nextStatus.messageId, "msg-unblocked");
+    assert.equal(hungStatusBeforeReject.status, "failed");
+    assert.ok(String(hungStatusBeforeReject.error || "").includes("check WhatsApp"), `got error: ${hungStatusBeforeReject.error}`);
+    assert.equal(nextCalls, 1, "queued tab behind hung send must drain before late rejection arrives");
+    assert.equal(nextStatusBeforeReject.status, "sent");
+    assert.equal(nextStatusBeforeReject.messageId, "msg-unblocked");
+
+    // Now fire k-hung's late rejection and confirm zero unhandledRejection errors
+    triggerLateReject();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(order, ["hung-started", "next-sent", "hung-late-rejected"]);
     assert.equal(unhandledErrors, 0, "late rejection after execution deadline must not emit unhandledRejection");
+
+    // Verify sendExecutionTimeoutMs clamps above sendTimeoutMs when configured smaller
+    const clampedBridge = createBridgeServer({
+      host: "127.0.0.1",
+      port: 0,
+      expectedToken: token,
+      sendTimeoutMs: 60,
+      sendExecutionTimeoutMs: 15,
+      getSocketState: () => ({ connected: true, selfPhoneMasked: "••••0001" }),
+      sendImageFn: () => new Promise(() => {}),
+      logger: { log() {}, warn() {} },
+    });
+    const clampedAddr = await clampedBridge.listen();
+    try {
+      const clampedRes = await fetch(`http://127.0.0.1:${clampedAddr.port}/send-qr`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+        body: JSON.stringify({ whatsappNumber: "9876543210", contactPerson: "Clamp", dedupKey: "k-clamp", qrDataUrl }),
+      });
+      assert.equal(clampedRes.status, 504, "clamped execution timeout must never fire before sendTimeoutMs");
+      const midStatus = await (
+        await fetch(`http://127.0.0.1:${clampedAddr.port}/send-status?dedupKey=k-clamp`, {
+          headers: { "X-TTD-Bridge-Token": token },
+        })
+      ).json();
+      assert.equal(midStatus.status, "pending", "at HTTP 504 (60ms), clamped execution (~110ms) must still be pending");
+      await new Promise((r) => setTimeout(r, 75));
+      const postStatus = await (
+        await fetch(`http://127.0.0.1:${clampedAddr.port}/send-status?dedupKey=k-clamp`, {
+          headers: { "X-TTD-Bridge-Token": token },
+        })
+      ).json();
+      assert.equal(postStatus.status, "failed", "clamped execution timeout must settle shortly after sendTimeoutMs");
+    } finally {
+      await clampedBridge.close();
+    }
   } finally {
     process.off("unhandledRejection", onUnhandled);
     await bridge.close();
