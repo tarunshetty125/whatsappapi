@@ -135,6 +135,23 @@ function isLikelyRecipientOrJidError(err) {
   );
 }
 
+function scheduleReconnect(decision) {
+  if (shuttingDown || terminalDisconnectMessage || reconnectTimer) return false;
+  const waitDelayMs = computeReconnectDelayMs(reconnectAttempt, { baseMs: decision.baseDelayMs });
+  reconnectAttempt += 1;
+  console.warn(
+    `[WA-Bridge] Connection closed (${decision.reasonLabel}) — reconnecting in ${waitDelayMs}ms (attempt ${reconnectAttempt})...`,
+  );
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startWhatsAppSocket().catch((err) => {
+      console.error("[WA-Bridge] Reconnect error:", err.message);
+      scheduleReconnect(decision);
+    });
+  }, waitDelayMs);
+  return true;
+}
+
 async function startWhatsAppSocket() {
   if (shuttingDown) return;
   const baileys = await getBaileys();
@@ -229,19 +246,7 @@ async function startWhatsAppSocket() {
         console.warn(`[WA-Bridge] ${terminalDisconnectMessage}`);
         return;
       }
-      if (!shuttingDown && !reconnectTimer) {
-        const waitDelayMs = computeReconnectDelayMs(reconnectAttempt, { baseMs: decision.baseDelayMs });
-        reconnectAttempt += 1;
-        console.warn(
-          `[WA-Bridge] Connection closed (${decision.reasonLabel}) — reconnecting in ${waitDelayMs}ms (attempt ${reconnectAttempt})...`,
-        );
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
-          startWhatsAppSocket().catch((err) =>
-            console.error("[WA-Bridge] Reconnect error:", err.message),
-          );
-        }, waitDelayMs);
-      }
+      scheduleReconnect(decision);
     }
   });
 }

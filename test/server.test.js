@@ -4,6 +4,7 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const vm = require("node:vm");
 const QRCode = require("qrcode-terminal/vendor/QRCode");
 const QRErrorCorrectLevel = require("qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel");
 const { PNG } = require("pngjs");
@@ -273,6 +274,66 @@ test("bridge rejects unauthenticated requests, rejects invalid PNGs, deduplicate
     assert.ok(allLogText.includes("••••3210"));
     assert.ok(allLogText.includes("••••3210 (TARUN SHETTY'S PAYMENT)"));
   } finally {
+    await bridge.close();
+  }
+});
+
+test("concurrent identical dedupKey requests reserve before async socket state and send exactly once", async () => {
+  const token = "reservation-barrier-token-1234567890";
+  let socketStateCalls = 0;
+  let sendCalls = 0;
+  let releaseSocketState;
+  const socketStateBarrier = new Promise((resolve) => {
+    releaseSocketState = resolve;
+  });
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    sendTimeoutMs: 250,
+    getSocketState: async () => {
+      socketStateCalls += 1;
+      await socketStateBarrier;
+      return { connected: true, selfPhoneMasked: "••••0001" };
+    },
+    sendImageFn: async () => {
+      sendCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return { messageId: "msg-reserved-once" };
+    },
+    logger: { log() {}, warn() {} },
+  });
+  const addr = await bridge.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const qrDataUrl = makeSamplePngDataUrl();
+  const post = () =>
+    fetch(`${baseUrl}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        dedupKey: "barrier-controlled-same-key",
+        qrDataUrl,
+      }),
+    });
+
+  try {
+    const firstRequest = post();
+    const concurrentRequest = post();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    releaseSocketState();
+    const responses = await Promise.all([firstRequest, concurrentRequest]);
+    const bodies = await Promise.all(responses.map((response) => response.json()));
+
+    assert.deepEqual(responses.map((response) => response.status), [200, 200]);
+    assert.deepEqual(
+      bodies.map((body) => body.duplicate).sort((a, b) => Number(a) - Number(b)),
+      [false, true],
+    );
+    assert.equal(socketStateCalls, 1, "the concurrent duplicate must wait on the reservation before reading socket state");
+    assert.equal(sendCalls, 1, "identical requests crossing the socket-state barrier must invoke one underlying send");
+  } finally {
+    releaseSocketState();
     await bridge.close();
   }
 });
@@ -1133,4 +1194,129 @@ test("stalled sendImageFn times out after sendExecutionTimeoutMs, marks failed, 
     process.off("unhandledRejection", onUnhandled);
     await bridge.close();
   }
+});
+
+test("late ESENDSTALLED success promotes status to sent and suppresses a later same-key retry", async () => {
+  const token = "late-success-token-1234567890abcdef";
+  let lateCalls = 0;
+  let nextCalls = 0;
+  let resolveLateSend;
+  let markLateStarted;
+  const lateStarted = new Promise((resolve) => {
+    markLateStarted = resolve;
+  });
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    minSendIntervalMs: 5,
+    sendTimeoutMs: 40,
+    sendExecutionTimeoutMs: 90,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••0001" }),
+    sendImageFn: (payload) => {
+      if (payload.dedupKey === "k-late-success") {
+        lateCalls += 1;
+        markLateStarted();
+        return new Promise((resolve) => {
+          resolveLateSend = resolve;
+        });
+      }
+      nextCalls += 1;
+      return Promise.resolve({ messageId: "msg-next-drained" });
+    },
+    logger: { log() {}, warn() {} },
+  });
+  const addr = await bridge.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const qrDataUrl = makeSamplePngDataUrl();
+  const post = (dedupKey) =>
+    fetch(`${baseUrl}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey, qrDataUrl }),
+    });
+  const status = (dedupKey) =>
+    fetch(`${baseUrl}/send-status?dedupKey=${dedupKey}`, {
+      headers: { "X-TTD-Bridge-Token": token },
+    }).then((response) => response.json());
+
+  try {
+    const lateRequest = post("k-late-success");
+    await lateStarted;
+    const nextRequest = post("k-next-after-late");
+    const [lateResponse, nextResponse] = await Promise.all([lateRequest, nextRequest]);
+    assert.equal(lateResponse.status, 504);
+    assert.equal(nextResponse.status, 504);
+
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    const failedLate = await status("k-late-success");
+    const drainedNext = await status("k-next-after-late");
+    assert.equal(failedLate.status, "failed", "the execution timeout must still expose failed before late settlement");
+    assert.equal(drainedNext.status, "sent", "the next tab must drain without waiting for the uncancellable send");
+    assert.equal(lateCalls, 1);
+    assert.equal(nextCalls, 1);
+
+    resolveLateSend({ messageId: "msg-late-success" });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const promotedLate = await status("k-late-success");
+    assert.equal(promotedLate.status, "sent");
+    assert.equal(promotedLate.messageId, "msg-late-success");
+
+    const retryResponse = await post("k-late-success");
+    const retryBody = await retryResponse.json();
+    assert.equal(retryResponse.status, 200);
+    assert.equal(retryBody.duplicate, true);
+    assert.equal(lateCalls, 1, "late success must prevent a second underlying send for the same key");
+    assert.equal(nextCalls, 1);
+  } finally {
+    resolveLateSend?.({ messageId: "msg-cleanup" });
+    await bridge.close();
+  }
+});
+
+test("reconnect scheduler retries rejected socket attempts with bounded backoff", async () => {
+  const serverSource = fs.readFileSync(path.join(__dirname, "..", "server.js"), "utf8");
+  const helperStart = serverSource.indexOf("function scheduleReconnect(decision) {");
+  const helperEnd = serverSource.indexOf("\nasync function startWhatsAppSocket", helperStart);
+  assert.ok(helperStart >= 0 && helperEnd > helperStart, "scheduleReconnect helper must be extractable");
+
+  const timers = [];
+  const context = {
+    shuttingDown: false,
+    terminalDisconnectMessage: "",
+    reconnectAttempt: 0,
+    reconnectTimer: null,
+    computeReconnectDelayMs,
+    startWhatsAppSocket: async () => {
+      throw new Error("mock reconnect failure");
+    },
+    setTimeout(fn, ms) {
+      const timer = { fn, ms };
+      timers.push(timer);
+      return timer;
+    },
+    console: { warn() {}, error() {} },
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    `${serverSource.slice(helperStart, helperEnd)}\nthis.scheduleReconnect = scheduleReconnect;`,
+    context,
+  );
+
+  const decision = { reasonLabel: "transient", baseDelayMs: 1500 };
+  assert.equal(context.scheduleReconnect(decision), true);
+  assert.equal(timers.length, 1);
+  const firstDelay = timers[0].ms;
+
+  timers[0].fn();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(timers.length, 2, "a rejected socket attempt must schedule the next retry");
+  assert.ok(timers[1].ms > firstDelay, "retry must use exponential backoff");
+  assert.ok(timers[1].ms <= 30000, "retry delay must remain bounded");
+  assert.equal(context.scheduleReconnect(decision), false, "a pending retry timer must not be duplicated");
+
+  context.terminalDisconnectMessage = "terminal stop";
+  timers[1].fn();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(timers.length, 2, "terminal disconnect must stop further retries");
 });
