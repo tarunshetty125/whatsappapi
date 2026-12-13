@@ -1696,8 +1696,9 @@ test("standalone local SQL dashboard auto-authenticates loopback session, stream
     const html = await dashRes.text();
     assert.ok(!html.includes(masterToken), "dashboard HTML must NEVER expose the master .bridge-token");
     assert.ok(html.includes("border:1px dashed"), "dashboard UI must match reference 1px dashed blueprint grid styling");
-    assert.ok(html.includes("Live QR dispatch queue") && html.includes("qrSqlCode"));
-    assert.ok(html.includes("Daily bookings CSV") && html.includes("csvTableBody") && html.includes("csvSqlCode"));
+    assert.ok(html.includes("Live QR dispatch queue") && html.includes("qrSummaryBar"));
+    assert.ok(html.includes("Daily bookings CSV") && html.includes("csvTableBody") && html.includes("csvSummaryBar"));
+    assert.ok(!html.includes("SELECT ") && !html.includes("ORDER BY"), "dashboard UI must use plain professional status text instead of SQL queries");
     assert.ok(
       !html.includes("qrRunBtn") && !html.includes("csvRunBtn") && !html.includes("refreshBtn") && !html.includes("▶ Run"),
       "dashboard UI must rely on auto-refresh only without manual Run/Refresh buttons"
@@ -1773,8 +1774,8 @@ test("standalone local SQL dashboard auto-authenticates loopback session, stream
     const activeSnap = await readNextSnapshots((s) => s.recentQr?.[0]?.status === "ACTIVE");
     assert.ok(activeSnap, "SSE must stream ACTIVE queue state immediately");
     assert.equal(activeSnap.stats.queuedCount, 1);
-    assert.ok(activeSnap.recentQr[0].recipientLabel.includes("••••3210"));
-    assert.ok(!JSON.stringify(activeSnap).includes("9876543210"), "dashboard snapshot must never leak plaintext phones");
+    assert.equal(activeSnap.recentQr[0].recipientLabel, "+91 98765 43210 (Tarun Shetty)");
+    assert.ok(!activeSnap.recentQr[0].recipientLabel.includes("PAYMENT"), "dashboard recipient label must show clean name without 'S PAYMENT");
 
     releaseSend({ messageId: "wamid-dash-1" });
     await sendPromise;
