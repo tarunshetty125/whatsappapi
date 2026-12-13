@@ -1654,3 +1654,175 @@ test("failed persistSentDedup cleans up temporary file instead of leaking .tmp f
     fs.rmSync(parentDir, { recursive: true, force: true });
   }
 });
+
+test("standalone local SQL dashboard auto-authenticates loopback session, streams live burst/CSV SSE updates, and never exposes bridge token or raw phones", async () => {
+  const masterToken = "master-secret-bridge-token-999988887777";
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-dash-test-"));
+  const bookingLogger = createBookingCsvLogger({ baseDir: tmpDir, logger: { log() {}, warn() {} } });
+
+  let releaseSend = null;
+  let socketConnected = true;
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    getSocketState: () => ({ connected: socketConnected, selfPhoneMasked: "••••1111" }),
+    sendImageFn: () =>
+      new Promise((resolve) => {
+        releaseSend = resolve;
+      }),
+    logBookingFn: (entry) => bookingLogger.logBooking(entry),
+    getDashboardBookingsFn: (dateStamp) => bookingLogger.readBookings(dateStamp),
+    logger: { log() {}, warn() {} },
+  });
+  const addr = await bridge.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Cross-site access is blocked and unauthenticated /dashboard/data fails closed
+    const crossSite = await fetch(`${baseUrl}/dashboard`, {
+      headers: { "Sec-Fetch-Site": "cross-site" },
+    });
+    assert.equal(crossSite.status, 403);
+
+    const unauthData = await fetch(`${baseUrl}/dashboard/data`);
+    assert.equal(unauthData.status, 401);
+
+    // 2. Direct browser GET /dashboard returns standalone SQL-terminal UI with auto-session cookie & token (never masterToken!)
+    const dashRes = await fetch(`${baseUrl}/dashboard`);
+    assert.equal(dashRes.status, 200);
+    const setCookie = String(dashRes.headers.get("set-cookie") || "");
+    assert.match(setCookie, /ttd_dash=[0-9a-f]{48};.*HttpOnly;.*SameSite=Strict/i);
+    const html = await dashRes.text();
+    assert.ok(!html.includes(masterToken), "dashboard HTML must NEVER expose the master .bridge-token");
+    assert.ok(html.includes("border:1px dashed"), "dashboard UI must match reference 1px dashed blueprint grid styling");
+    assert.ok(html.includes("Live QR dispatch queue") && html.includes("qrSqlCode"));
+    assert.ok(html.includes("Daily bookings CSV") && html.includes("csvTableBody") && html.includes("csvSqlCode"));
+    assert.ok(
+      !html.includes("qrRunBtn") && !html.includes("csvRunBtn") && !html.includes("refreshBtn") && !html.includes("▶ Run"),
+      "dashboard UI must rely on auto-refresh only without manual Run/Refresh buttons"
+    );
+    assert.ok(
+      html.includes('html[data-theme="console"]') &&
+      html.includes('html[data-theme="dark"]') &&
+      html.includes('html[data-theme="white"]'),
+      "dashboard UI must define Console, Dark, and White themes"
+    );
+    assert.ok(
+      html.includes('data-theme-choice="console"') &&
+      html.includes('data-theme-choice="dark"') &&
+      html.includes('data-theme-choice="white"'),
+      "dashboard UI must render theme switcher buttons for Console, Dark, and White"
+    );
+    const dashTokenMatch = html.match(/"token":"([0-9a-f]{48})"/);
+    assert.ok(dashTokenMatch, "dashboard HTML must inject ephemeral read-only session token");
+    const dashToken = dashTokenMatch[1];
+
+    // 3. Connect SSE /dashboard/stream using auto-session token and verify live queue -> sent -> dedup -> CSV sync
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/dashboard/stream?dashToken=${dashToken}`, { signal: sseAbort.signal });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuffer = "";
+    const receivedSnapshots = [];
+
+    const readNextSnapshots = async (predicate, timeoutMs = 1500) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (receivedSnapshots.some(predicate)) return receivedSnapshots.find(predicate);
+        const readPromise = reader.read();
+        const race = await Promise.race([
+          readPromise,
+          new Promise((r) => setTimeout(() => r({ timeout: true }), Math.max(20, deadline - Date.now()))),
+        ]);
+        if (race.timeout) break;
+        if (race.done) break;
+        sseBuffer += decoder.decode(race.value, { stream: true });
+        let sepIdx;
+        while ((sepIdx = sseBuffer.indexOf("\n\n")) >= 0) {
+          const chunk = sseBuffer.slice(0, sepIdx);
+          sseBuffer = sseBuffer.slice(sepIdx + 2);
+          const dataLine = chunk.split("\n").find((l) => l.startsWith("data: "));
+          if (dataLine) {
+            receivedSnapshots.push(JSON.parse(dataLine.slice(6)));
+          }
+        }
+      }
+      return receivedSnapshots.find(predicate) || null;
+    };
+
+    const initialSnap = await readNextSnapshots((s) => s.ok === true);
+    assert.ok(initialSnap, "SSE stream must emit initial snapshot immediately");
+    assert.equal(initialSnap.socket.connected, true);
+
+    // Enqueue slow QR job -> ACTIVE snapshot streamed over SSE cleanly
+    const sendPromise = fetch(`${baseUrl}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Tarun Shetty",
+        amountText: "₹600",
+        dedupKey: "dash-live-1",
+        paymentDetails: { serviceLabel: "Special Entry Darshan", ticketId: "881122", slotLabel: "16:00" },
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+
+    const activeSnap = await readNextSnapshots((s) => s.recentQr?.[0]?.status === "ACTIVE");
+    assert.ok(activeSnap, "SSE must stream ACTIVE queue state immediately");
+    assert.equal(activeSnap.stats.queuedCount, 1);
+    assert.ok(activeSnap.recentQr[0].recipientLabel.includes("••••3210"));
+    assert.ok(!JSON.stringify(activeSnap).includes("9876543210"), "dashboard snapshot must never leak plaintext phones");
+
+    releaseSend({ messageId: "wamid-dash-1" });
+    await sendPromise;
+
+    const sentSnap = await readNextSnapshots((s) => s.recentQr?.[0]?.status === "SENT");
+    assert.ok(sentSnap, "SSE must stream settled SENT state cleanly");
+    assert.equal(sentSnap.stats.sentTotal, 1);
+    assert.equal(sentSnap.recentQr[0].messageId, "wamid-dash-1");
+
+    // Log settled CSV booking -> SSE immediately includes new CSV row cleanly
+    const logRes = await fetch(`${baseUrl}/log-booking`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        status: "SUCCESS",
+        service: "Special Entry Darshan",
+        bookingRefNo: "IDJ778899",
+        ticketId: "881122",
+        amountText: "₹600",
+        slotDate: "20 Dec 2026",
+        slotTime: "04:00 PM",
+        routePath: "/booking-details",
+      }),
+    });
+    assert.equal(logRes.status, 200);
+
+    const csvSnap = await readNextSnapshots((s) => s.bookings?.rows?.some((r) => r.bookingRefNo === "IDJ778899"));
+    assert.ok(csvSnap, "SSE must stream newly logged CSV row in real time");
+    assert.equal(csvSnap.bookings.rows[0].status, "SUCCESS");
+
+    // /dashboard/data & /dashboard/csv work via cookie or header cleanly
+    const dataRes = await fetch(`${baseUrl}/dashboard/data`, {
+      headers: { "X-TTD-Dashboard-Token": dashToken },
+    }).then((r) => r.json());
+    assert.equal(dataRes.ok, true);
+    assert.equal(dataRes.bookings.rows[0].bookingRefNo, "IDJ778899");
+
+    const csvDownload = await fetch(`${baseUrl}/dashboard/csv`, {
+      headers: { "X-TTD-Dashboard-Token": dashToken },
+    });
+    assert.equal(csvDownload.status, 200);
+    assert.match(String(csvDownload.headers.get("content-type") || ""), /text\/csv/i);
+    const csvText = await csvDownload.text();
+    assert.ok(csvText.includes("IDJ778899"));
+
+    sseAbort.abort();
+  } finally {
+    await bridge.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

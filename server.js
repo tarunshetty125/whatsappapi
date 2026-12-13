@@ -77,6 +77,7 @@ let terminalDisconnectMessage = "";
 let reconnectAttempt = 0;
 let reconnectTimer = null;
 let shuttingDown = false;
+let activeBridge = null;
 const connectionWaiters = new Set();
 
 function refreshBridgeTokenAndSync(reason = "startup") {
@@ -216,6 +217,7 @@ async function startWhatsAppSocket() {
       refreshBridgeTokenAndSync("qr");
       console.log("\n[WA-Bridge] Scan this WhatsApp Linked Devices QR (use a dedicated/spare SIM if available):");
       qrcode.generate(qr, { small: true });
+      activeBridge?.notifyDashboardChange?.();
     }
     if (connection === "open") {
       const rawAccount = String(sock.user?.id?.split(":")[0] || sock.user?.id || "");
@@ -229,6 +231,7 @@ async function startWhatsAppSocket() {
       selfPhoneMasked = maskPhone(rawAccount);
       refreshBridgeTokenAndSync("open");
       resolveConnectionWaiters(true);
+      activeBridge?.notifyDashboardChange?.();
       console.log(`[WA-Bridge] WhatsApp connected (${selfPhoneMasked})`);
       return;
     }
@@ -244,9 +247,11 @@ async function startWhatsAppSocket() {
         terminalDisconnectMessage =
           `WhatsApp session closed (${decision.reasonLabel}) — check auth_info/ and re-link in bridge terminal`;
         resolveConnectionWaiters(false);
+        activeBridge?.notifyDashboardChange?.();
         console.warn(`[WA-Bridge] ${terminalDisconnectMessage}`);
         return;
       }
+      activeBridge?.notifyDashboardChange?.();
       scheduleReconnect(decision);
     }
   });
@@ -340,11 +345,14 @@ async function main() {
     resolveJidFn: resolveRecipientJid,
     sentDedupFilePath: SENT_DEDUP_FILE,
     logBookingFn: (entry) => bookingLogger.logBooking(entry),
+    getDashboardBookingsFn: (dateStamp) => bookingLogger.readBookings(dateStamp),
   });
+  activeBridge = bridge;
 
   await bridge.listen();
   console.log("=========================================================");
   console.log(`TTD WhatsApp Bridge listening on http://${HOST}:${PORT}`);
+  console.log(`Local SQL Dashboard:   http://${HOST}:${PORT}/dashboard`);
   console.log("Bridge token loaded from local secure configuration.");
   console.log(
     `Queue pacing: ${MIN_SEND_INTERVAL_MS}ms | Send timeout: ${SEND_TIMEOUT_MS}ms | JID cache TTL: ${Math.round(JID_CACHE_TTL_MS / 3600000)}h`,
