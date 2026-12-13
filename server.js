@@ -26,6 +26,7 @@ function readIntEnv(name, fallback, min = 0, max = 86400000) {
 const HOST = "127.0.0.1";
 const PORT = readIntEnv("TTD_BRIDGE_PORT", 3847, 1, 65535);
 const AUTH_DIR = path.join(__dirname, "auth_info");
+const SENT_DEDUP_FILE = path.join(__dirname, ".sent-qr-dedup.json");
 const MIN_SEND_INTERVAL_MS = readIntEnv("TTD_BRIDGE_MIN_SEND_INTERVAL_MS", 350, 0, 15000);
 const JID_CACHE_TTL_MS = readIntEnv("TTD_BRIDGE_JID_CACHE_TTL_MS", 21600000, 1000, 7 * 24 * 60 * 60 * 1000);
 const SEND_TIMEOUT_MS = readIntEnv("TTD_BRIDGE_SEND_TIMEOUT_MS", 8000, 500, 60000);
@@ -251,7 +252,7 @@ async function startWhatsAppSocket() {
   });
 }
 
-async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption }) {
+async function resolveRecipientJid(whatsappNumber, fallbackJid) {
   if (!activeSocket || !isConnected) {
     throw new Error(terminalDisconnectMessage || "WhatsApp socket is not connected");
   }
@@ -259,7 +260,11 @@ async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption }) {
   const lookupFn = typeof activeSocket.onWhatsApp === "function"
     ? (num) => activeSocket.onWhatsApp(num)
     : null;
-  const resolved = await jidResolver.resolve(whatsappNumber, lookupFn, jid);
+  return jidResolver.resolve(whatsappNumber, lookupFn, fallbackJid);
+}
+
+async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption }) {
+  const resolved = await resolveRecipientJid(whatsappNumber, jid);
   const targetJid = resolved.jid || jid;
 
   if (!activeSocket || !isConnected) {
@@ -332,6 +337,8 @@ async function main() {
     }),
     waitForConnectionFn: () => waitForConnectedSocket(RECONNECT_GRACE_MS),
     sendImageFn: sendQrImage,
+    resolveJidFn: resolveRecipientJid,
+    sentDedupFilePath: SENT_DEDUP_FILE,
     logBookingFn: (entry) => bookingLogger.logBooking(entry),
   });
 

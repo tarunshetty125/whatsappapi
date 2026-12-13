@@ -1320,3 +1320,337 @@ test("reconnect scheduler retries rejected socket attempts with bounded backoff"
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(timers.length, 2, "terminal disconnect must stop further retries");
 });
+
+test("/send-status reports live queuePosition, queueDepth, and waitingAhead during queued bursts", async () => {
+  const token = "queue-pos-token-1234567890abcdef";
+  const gates = new Map();
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    sendTimeoutMs: 40,
+    sendExecutionTimeoutMs: 5000,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: maskPhone("919900001111") }),
+    sendImageFn: ({ dedupKey }) =>
+      new Promise((resolve) => {
+        gates.set(dedupKey, resolve);
+      }),
+    logger: { log() {}, warn() {} },
+  });
+  const addr = await bridge.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const post = (dedupKey) =>
+    fetch(`${baseUrl}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Tarun",
+        dedupKey,
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+
+  const status = (dedupKey) =>
+    fetch(`${baseUrl}/send-status?dedupKey=${encodeURIComponent(dedupKey)}`, {
+      headers: { "X-TTD-Bridge-Token": token },
+    }).then((r) => r.json());
+
+  try {
+    const p1 = post("q-1");
+    await new Promise((r) => setTimeout(r, 10));
+    const p2 = post("q-2");
+    await new Promise((r) => setTimeout(r, 10));
+    const p3 = post("q-3");
+
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r1.status, 504);
+    assert.equal(r2.status, 504);
+    assert.equal(r3.status, 504);
+    const b3 = await r3.json();
+    assert.equal(b3.queuePosition, 3);
+    assert.equal(b3.queueDepth, 3);
+
+    const s1 = await status("q-1");
+    const s2 = await status("q-2");
+    const s3 = await status("q-3");
+    assert.deepEqual(
+      { pos: s1.queuePosition, depth: s1.queueDepth, ahead: s1.waitingAhead },
+      { pos: 1, depth: 3, ahead: 0 },
+    );
+    assert.deepEqual(
+      { pos: s2.queuePosition, depth: s2.queueDepth, ahead: s2.waitingAhead },
+      { pos: 2, depth: 3, ahead: 1 },
+    );
+    assert.deepEqual(
+      { pos: s3.queuePosition, depth: s3.queueDepth, ahead: s3.waitingAhead },
+      { pos: 3, depth: 3, ahead: 2 },
+    );
+
+    gates.get("q-1")({ messageId: "m1" });
+    await new Promise((r) => setTimeout(r, 15));
+    const s3After1 = await status("q-3");
+    assert.deepEqual(
+      { pos: s3After1.queuePosition, depth: s3After1.queueDepth, ahead: s3After1.waitingAhead },
+      { pos: 2, depth: 2, ahead: 1 },
+    );
+
+    gates.get("q-2")({ messageId: "m2" });
+    await new Promise((r) => setTimeout(r, 15));
+    gates.get("q-3")({ messageId: "m3" });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const done3 = await status("q-3");
+    assert.equal(done3.status, "sent");
+    assert.equal(done3.messageId, "m3");
+  } finally {
+    for (const resolve of gates.values()) resolve({ messageId: "cleanup" });
+    await bridge.close();
+  }
+});
+
+test("POST /resolve-jid validates payload, rejects disconnected state, pre-warms JID cache, and reports unregistered recipients", async () => {
+  const token = "resolve-jid-token-1234567890abcd";
+  let connected = false;
+  let lookupCalls = 0;
+  const resolver = createJidResolver({ ttlMs: 60000, getAccountKey: () => "acct-prewarm" });
+
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    getSocketState: () => ({ connected, selfPhoneMasked: maskPhone("919900001111") }),
+    sendImageFn: async () => ({ messageId: "ok" }),
+    resolveJidFn: async (whatsappNumber) => {
+      return resolver.resolve(whatsappNumber, async (num) => {
+        lookupCalls += 1;
+        if (num === "919111111111") return [{ exists: false }];
+        if (num === "919222222222") throw new Error("socket temporarily unavailable");
+        if (num === "919333333333") return [];
+        return [{ exists: true, jid: `${num}@s.whatsapp.net` }];
+      });
+    },
+    logger: { log() {}, warn() {} },
+  });
+  const addr = await bridge.listen();
+  const url = `http://127.0.0.1:${addr.port}/resolve-jid`;
+
+  try {
+    const badCt = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain", "X-TTD-Bridge-Token": token },
+      body: "{}",
+    });
+    assert.equal(badCt.status, 415);
+
+    const badPhone = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ whatsappNumber: "123" }),
+    });
+    assert.equal(badPhone.status, 400);
+
+    const offlineRes = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ whatsappNumber: "9876543210" }),
+    });
+    assert.equal(offlineRes.status, 503);
+
+    connected = true;
+    const warm1 = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ whatsappNumber: "9876543210" }),
+    });
+    const warmBody1 = await warm1.json();
+    assert.equal(warm1.status, 200);
+    assert.equal(warmBody1.ok, true);
+    assert.equal(warmBody1.prewarmed, true);
+    assert.equal(warmBody1.cached, false);
+    assert.equal(lookupCalls, 1);
+
+    // Subsequent pre-warm or send hits the warmed JID cache without calling onWhatsApp again
+    const warm2 = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ whatsappNumber: "9876543210" }),
+    });
+    const warmBody2 = await warm2.json();
+    assert.equal(warm2.status, 200);
+    assert.equal(warmBody2.cached, true);
+    assert.equal(lookupCalls, 1);
+
+    const unregRes = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ whatsappNumber: "9111111111" }),
+    });
+    const unregBody = await unregRes.json();
+    assert.equal(unregRes.status, 422);
+    assert.equal(unregBody.ok, false);
+    assert.equal(unregBody.registered, false);
+
+    // Transient lookup failure must return 502 + prewarmed:false (never registered:true)
+    const transientRes = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ whatsappNumber: "9222222222" }),
+    });
+    const transientBody = await transientRes.json();
+    assert.equal(transientRes.status, 502);
+    assert.equal(transientBody.ok, false);
+    assert.equal(transientBody.prewarmed, false);
+    assert.equal(transientBody.registered, undefined);
+
+    // Ambiguous/empty lookup must not falsely claim registered:true
+    const ambiguousRes = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({ whatsappNumber: "9333333333" }),
+    });
+    const ambiguousBody = await ambiguousRes.json();
+    assert.equal(ambiguousRes.status, 200);
+    assert.equal(ambiguousBody.ok, true);
+    assert.equal(ambiguousBody.prewarmed, false);
+    assert.equal(ambiguousBody.registered, undefined);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("persisted sentDedup prevents duplicate sends across bridge restarts without storing plaintext keys or phones", async () => {
+  const token = "persist-dedup-token-1234567890ab";
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-sent-dedup-"));
+  const sentDedupFilePath = path.join(tmpDir, ".sent-qr-dedup.json");
+  let fakeNow = 1_700_000_000_000;
+  let sends = 0;
+
+  const makeBridge = () =>
+    createBridgeServer({
+      host: "127.0.0.1",
+      port: 0,
+      expectedToken: token,
+      sentDedupFilePath,
+      dedupTtlMs: 15 * 60 * 1000,
+      nowFn: () => fakeNow,
+      getSocketState: () => ({ connected: true, selfPhoneMasked: maskPhone("919900001111") }),
+      sendImageFn: async () => {
+        sends += 1;
+        return { messageId: `msg-${sends}` };
+      },
+      logger: { log() {}, warn() {} },
+    });
+
+  const bridgeA = makeBridge();
+  const addrA = await bridgeA.listen();
+  try {
+    const res1 = await fetch(`http://127.0.0.1:${addrA.port}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Tarun",
+        dedupKey: "qr-pay-restart-9876543210",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    assert.equal(res1.status, 200);
+    assert.equal(sends, 1);
+
+    const diskText = fs.readFileSync(sentDedupFilePath, "utf8");
+    assert.ok(!diskText.includes("qr-pay-restart"), "persisted dedup file must hash dedupKey");
+    assert.ok(!diskText.includes("9876543210"), "persisted dedup file must not contain plaintext phone");
+    assert.ok(/[0-9a-f]{64}/i.test(diskText), "persisted dedup file must store SHA-256 hash keys");
+  } finally {
+    await bridgeA.close();
+  }
+
+  // Simulated process restart 5 minutes later -> still deduplicated
+  fakeNow += 5 * 60 * 1000;
+  const bridgeB = makeBridge();
+  const addrB = await bridgeB.listen();
+  try {
+    const statusAfterRestart = await fetch(
+      `http://127.0.0.1:${addrB.port}/send-status?dedupKey=${encodeURIComponent("qr-pay-restart-9876543210")}`,
+      { headers: { "X-TTD-Bridge-Token": token } },
+    ).then((r) => r.json());
+    assert.equal(statusAfterRestart.status, "sent");
+    assert.equal(statusAfterRestart.restored, true);
+
+    const dupAfterRestart = await fetch(`http://127.0.0.1:${addrB.port}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Tarun",
+        dedupKey: "qr-pay-restart-9876543210",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    }).then((r) => r.json());
+    assert.equal(dupAfterRestart.ok, true);
+    assert.equal(dupAfterRestart.duplicate, true);
+    assert.equal(sends, 1, "restart must prevent duplicate WhatsApp dispatch within 15m TTL");
+  } finally {
+    await bridgeB.close();
+  }
+
+  // Simulated restart after 15m TTL expires -> stale hash evicted cleanly
+  fakeNow += 11 * 60 * 1000;
+  const bridgeC = makeBridge();
+  const addrC = await bridgeC.listen();
+  try {
+    const freshAfterTtl = await fetch(`http://127.0.0.1:${addrC.port}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Tarun",
+        dedupKey: "qr-pay-restart-9876543210",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    }).then((r) => r.json());
+    assert.equal(freshAfterTtl.duplicate, false);
+    assert.equal(sends, 2);
+  } finally {
+    await bridgeC.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("failed persistSentDedup cleans up temporary file instead of leaking .tmp files", async () => {
+  const token = "tmp-cleanup-token-1234567890abcd";
+  const parentDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-tmp-cleanup-"));
+  const dirAsFileTarget = path.join(parentDir, "blocked-target");
+  fs.mkdirSync(dirAsFileTarget);
+
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    sentDedupFilePath: dirAsFileTarget,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: maskPhone("919900001111") }),
+    sendImageFn: async () => ({ messageId: "msg-tmp-1" }),
+    logger: { log() {}, warn() {} },
+  });
+  const addr = await bridge.listen();
+  try {
+    const res = await fetch(`http://127.0.0.1:${addr.port}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": token },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Tarun",
+        dedupKey: "qr-tmp-cleanup-1",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    assert.equal(res.status, 200);
+    const entries = fs.readdirSync(parentDir);
+    assert.deepEqual(entries, ["blocked-target"], "failed renameSync must unlink its .tmp file cleanly");
+  } finally {
+    await bridge.close();
+    fs.rmSync(parentDir, { recursive: true, force: true });
+  }
+});
