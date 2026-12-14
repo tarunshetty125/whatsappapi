@@ -5,6 +5,7 @@ const QRCode = require("qrcode-terminal/vendor/QRCode");
 const QRErrorCorrectLevel = require("qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel");
 const {
   maskPhone,
+  normalizeWhatsappNumber,
   loadOrCreateToken,
   syncExtensionBridgeConfig,
   createBridgeServer,
@@ -29,6 +30,7 @@ const HOST = "127.0.0.1";
 const PORT = readIntEnv("TTD_BRIDGE_PORT", 3847, 1, 65535);
 const AUTH_DIR = path.join(__dirname, "auth_info");
 const SENT_DEDUP_FILE = path.join(__dirname, ".sent-qr-dedup.json");
+const JID_CACHE_FILE = path.join(__dirname, ".jid-cache.json");
 const MIN_SEND_INTERVAL_MS = readIntEnv("TTD_BRIDGE_MIN_SEND_INTERVAL_MS", 350, 0, 15000);
 const JID_CACHE_TTL_MS = readIntEnv("TTD_BRIDGE_JID_CACHE_TTL_MS", 21600000, 1000, 7 * 24 * 60 * 60 * 1000);
 const SEND_TIMEOUT_MS = readIntEnv("TTD_BRIDGE_SEND_TIMEOUT_MS", 8000, 500, 60000);
@@ -133,7 +135,43 @@ const jidResolver = createJidResolver({
   ttlMs: JID_CACHE_TTL_MS,
   maxEntries: 500,
   getAccountKey: () => activeAccountKey || "default",
+  cacheFilePath: JID_CACHE_FILE,
+  logger: console,
 });
+
+async function extractIncomingReplyPhones(sock, msg) {
+  const key = msg?.key;
+  if (!key || key.fromMe) return [];
+  const remoteJid = String(key.remoteJid || "").trim();
+  if (
+    !remoteJid ||
+    remoteJid === "status@broadcast" ||
+    remoteJid.endsWith("@g.us") ||
+    remoteJid.endsWith("@broadcast") ||
+    remoteJid.endsWith("@newsletter")
+  ) {
+    return [];
+  }
+  const candidates = [key.remoteJidAlt, key.participantAlt, key.senderPn, key.participantPn];
+  if (remoteJid.endsWith("@s.whatsapp.net") || remoteJid.endsWith("@c.us")) {
+    candidates.push(remoteJid);
+  }
+  const out = new Set();
+  const pushCandidate = (raw) => {
+    const clean = String(raw || "").trim().split("@")[0].split(":")[0].trim();
+    if (!clean) return;
+    const norm = normalizeWhatsappNumber(clean) || clean.replace(/\D/g, "");
+    if (/^\d{10,15}$/.test(norm)) out.add(norm);
+  };
+  for (const item of candidates) pushCandidate(item);
+  if (out.size === 0 && remoteJid.endsWith("@lid") && sock?.signalRepository?.lidMapping?.getPNForLID) {
+    try {
+      const pnJid = await sock.signalRepository.lidMapping.getPNForLID(remoteJid);
+      pushCandidate(pnJid);
+    } catch (_) {}
+  }
+  return Array.from(out);
+}
 
 function resolveConnectionWaiters(ready) {
   for (const waiter of connectionWaiters) {
@@ -236,10 +274,67 @@ async function startWhatsAppSocket() {
   activeSocket = sock;
   sock.ev.on("creds.update", saveCreds);
   sock.ev.on("messages.upsert", (event) => {
+    if (sock !== activeSocket) return;
     const msgs = Array.isArray(event?.messages) ? event.messages : [];
     for (const msg of msgs) {
       if (msg?.key?.fromMe && msg?.key?.id && msg?.message) {
         sentMessageStore.remember(msg);
+      } else if (msg?.key && !msg.key.fromMe) {
+        const rawTs = Number(msg?.messageTimestamp?.low ?? msg?.messageTimestamp ?? 0);
+        const messageTimestampMs = Number.isFinite(rawTs) && rawTs > 0
+          ? (rawTs < 1e12 ? rawTs * 1000 : rawTs)
+          : 0;
+        extractIncomingReplyPhones(sock, msg)
+          .then((phoneNumbers) => {
+            if (sock === activeSocket && phoneNumbers.length > 0) {
+              activeBridge?.recordCustomerReplySignal?.({ phoneNumbers, messageTimestampMs });
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  });
+
+  // Baileys consumes normal server ACKs silently in handleBadAck unless attrs.error is set;
+  // observe positive server ACKs directly so ✓ server updates immediately.
+  sock.ws?.on?.("CB:ack,class:message", (node) => {
+    if (sock !== activeSocket) return;
+    const attrs = node?.attrs;
+    const messageId = String(attrs?.id || "").trim();
+    if (messageId && !attrs?.error) {
+      activeBridge?.recordMessageDeliveryStatus?.({ messageId, statusCode: 2 });
+    }
+  });
+
+  sock.ev.on("messages.update", (updates) => {
+    if (sock !== activeSocket || !Array.isArray(updates)) return;
+    for (const item of updates) {
+      if (item?.key?.fromMe === false) continue;
+      const rawStatus = item?.update?.status;
+      if (rawStatus === undefined || rawStatus === null) continue;
+      const messageId = String(item?.key?.id || "").trim();
+      const statusCode = Number(rawStatus);
+      if (messageId && Number.isFinite(statusCode)) {
+        activeBridge?.recordMessageDeliveryStatus?.({ messageId, statusCode });
+      }
+    }
+  });
+
+  sock.ev.on("message-receipt.update", (updates) => {
+    if (sock !== activeSocket || !Array.isArray(updates)) return;
+    for (const item of updates) {
+      if (item?.key?.fromMe === false) continue;
+      const messageId = String(item?.key?.id || "").trim();
+      const receipt = item?.receipt;
+      if (!messageId || !receipt) continue;
+      let statusCode = 0;
+      if (receipt.readTimestamp || receipt.playedTimestamp) {
+        statusCode = 4;
+      } else if (receipt.receiptTimestamp) {
+        statusCode = 3;
+      }
+      if (statusCode > 0) {
+        activeBridge?.recordMessageDeliveryStatus?.({ messageId, statusCode });
       }
     }
   });
@@ -343,7 +438,10 @@ async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption }) {
       "ESENDEXECUTIONTIMEOUT",
     );
     sentMessageStore.remember(sent);
-    return { messageId: sent?.key?.id || attemptMessageId || null };
+    return {
+      messageId: sent?.key?.id || attemptMessageId || null,
+      statusCode: Number(sent?.status) || 0,
+    };
   } catch (err) {
     if (attemptMessageId) {
       const echoed = await sentMessageStore.getMessage({ id: attemptMessageId });

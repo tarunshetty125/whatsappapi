@@ -38,6 +38,7 @@ const {
   buildBookingDedupKey,
   createBookingCsvLogger,
 } = require("../lib/booking-log");
+const { renderDashboardHtml } = require("../lib/dashboard");
 
 function makeSamplePngDataUrl() {
   const bytes = Buffer.concat([PNG_MAGIC, Buffer.from("TEST_QR_PNG_DATA")]);
@@ -2721,5 +2722,517 @@ test("historical views do not falsely crash live overnight jobs, dedupHits persi
     assert.equal(sendCalls, 0);
   } finally {
     await asyncBridge.close();
+  }
+});
+
+test("createJidResolver persists SHA-256 keyed encrypted cache across restarts with 0600 permissions", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-jid-persist-"));
+  const cacheFilePath = path.join(tmpDir, ".jid-cache.json");
+  let accountKey = "919900112233";
+  let currentNow = 1_700_000_000_000;
+
+  try {
+    const resolverA = createJidResolver({
+      ttlMs: 60_000,
+      maxEntries: 50,
+      getAccountKey: () => accountKey,
+      cacheFilePath,
+      nowFn: () => currentNow,
+      logger: { log() {}, warn() {} },
+    });
+
+    let lookupCallsA = 0;
+    const res1 = await resolverA.resolve("9876543210", async (num) => {
+      lookupCallsA += 1;
+      return [{ exists: true, jid: `${num}@s.whatsapp.net` }];
+    });
+    assert.deepEqual(res1, { jid: "9876543210@s.whatsapp.net", cached: false, verified: true });
+    assert.equal(lookupCallsA, 1);
+
+    // Inspect disk file: must be mode 0600 and contain ZERO plaintext phone digits or raw JID
+    const stat = fs.statSync(cacheFilePath);
+    assert.equal(stat.mode & 0o777, 0o600);
+    const rawDisk = fs.readFileSync(cacheFilePath, "utf8");
+    assert.equal(rawDisk.includes("9876543210"), false, "plaintext recipient phone must not exist in .jid-cache.json");
+    assert.equal(rawDisk.includes("919900112233"), false, "plaintext self phone must not exist in .jid-cache.json");
+    assert.equal(rawDisk.includes("@s.whatsapp.net"), false, "raw JID must not exist in .jid-cache.json");
+
+    // Simulate process restart with empty memory store
+    const resolverB = createJidResolver({
+      ttlMs: 60_000,
+      maxEntries: 50,
+      getAccountKey: () => accountKey,
+      cacheFilePath,
+      nowFn: () => currentNow + 5_000,
+      logger: { log() {}, warn() {} },
+    });
+
+    const res2 = await resolverB.resolve("9876543210", async () => {
+      throw new Error("lookupFn should not run on persistent cache hit");
+    });
+    assert.deepEqual(res2, { jid: "9876543210@s.whatsapp.net", cached: true, verified: true });
+
+    // Switching self WhatsApp account must isolate keys
+    accountKey = "918800112233";
+    let acct2Lookups = 0;
+    const resAcct2 = await resolverB.resolve("9876543210", async () => {
+      acct2Lookups += 1;
+      return [{ exists: true, jid: "919876543210@s.whatsapp.net" }];
+    });
+    assert.equal(acct2Lookups, 1);
+    assert.equal(resAcct2.cached, false);
+
+    // invalidate removes only that account+recipient entry from disk across restart
+    accountKey = "919900112233";
+    resolverB.invalidate("9876543210");
+    const resolverC = createJidResolver({
+      ttlMs: 60_000,
+      maxEntries: 50,
+      getAccountKey: () => accountKey,
+      cacheFilePath,
+      nowFn: () => currentNow + 6_000,
+      logger: { log() {}, warn() {} },
+    });
+    let lookupAfterInv = 0;
+    await resolverC.resolve("9876543210", async () => {
+      lookupAfterInv += 1;
+      return [{ exists: true, jid: "919876543210@s.whatsapp.net" }];
+    });
+    assert.equal(lookupAfterInv, 1);
+
+    // TTL expiration evicts stale cache on next load
+    currentNow += 70_000;
+    const resolverD = createJidResolver({
+      ttlMs: 60_000,
+      maxEntries: 50,
+      getAccountKey: () => accountKey,
+      cacheFilePath,
+      nowFn: () => currentNow,
+      logger: { log() {}, warn() {} },
+    });
+    const postExpiry = JSON.parse(fs.readFileSync(cacheFilePath, "utf8"));
+    assert.equal(Object.keys(postExpiry.entries || {}).length, 0);
+
+    // clear() empties disk store immediately
+    await resolverD.resolve("9876543210", async () => [{ exists: true, jid: "919876543210@s.whatsapp.net" }]);
+    assert.equal(Object.keys(JSON.parse(fs.readFileSync(cacheFilePath, "utf8")).entries).length, 1);
+    resolverD.clear();
+    assert.equal(Object.keys(JSON.parse(fs.readFileSync(cacheFilePath, "utf8")).entries).length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("recordMessageDeliveryStatus enforces monotonic receipts and recordCustomerReplySignal stores zero PII/chat text", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-ack-reply-"));
+  const masterToken = "token-0123456789abcdef";
+  const nowMs = new Date(2026, 11, 14, 15, 30, 0).getTime();
+  const logsDir = path.join(tmpDir, "logs");
+
+  const bridgeA = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••4406" }),
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    qrHistoryDir: logsDir,
+    nowFn: () => nowMs,
+    sendImageFn: async ({ whatsappNumber }) => {
+      if (whatsappNumber === "919876543210") {
+        // Simulate early receipt arriving just before send resolves
+        bridgeA.recordMessageDeliveryStatus({ messageId: "wamid.early", statusCode: 3 });
+        return { messageId: "wamid.early" };
+      }
+      return { messageId: "wamid.second" };
+    },
+    logger: { log() {}, warn() {} },
+  });
+
+  try {
+    const addr = await bridgeA.listen();
+    const url = `http://127.0.0.1:${addr.port}`;
+    const send = (num, dedupKey) =>
+      fetch(`${url}/send-qr`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+        body: JSON.stringify({
+          whatsappNumber: num,
+          contactPerson: "Buyer",
+          amountText: "₹600",
+          dedupKey,
+          qrDataUrl: makeSamplePngDataUrl(),
+        }),
+      });
+
+    assert.equal((await send("9876543210", "ack-k1")).status, 200);
+    assert.equal((await send("9988776655", "ack-k2")).status, 200);
+
+    // Monotonic receipt progression for second message: 2 -> 4 -> ignore downgrade 3
+    assert.deepEqual(bridgeA.recordMessageDeliveryStatus({ messageId: "wamid.second", statusCode: 2 }), {
+      updated: true,
+      deliveryAck: 2,
+      seq: 2,
+    });
+    assert.deepEqual(bridgeA.recordMessageDeliveryStatus({ messageId: "wamid.second", statusCode: 4 }), {
+      updated: true,
+      deliveryAck: 4,
+      seq: 2,
+    });
+    assert.deepEqual(bridgeA.recordMessageDeliveryStatus({ messageId: "wamid.second", statusCode: 3 }), {
+      updated: false,
+      deliveryAck: 4,
+    });
+
+    // Stale pre-QR message timestamp must NOT flag a later QR as replied
+    const repStale = bridgeA.recordCustomerReplySignal({
+      phoneNumbers: ["919988776655@s.whatsapp.net"],
+      messageTimestampMs: nowMs - 60_000,
+    });
+    assert.deepEqual(repStale, { updated: false, count: 0 });
+
+    // Trigger privacy-safe customer reply signal for first buyer only
+    const rep1 = bridgeA.recordCustomerReplySignal({
+      phoneNumbers: ["919876543210@s.whatsapp.net"],
+      messageTimestampMs: nowMs + 500,
+    });
+    assert.deepEqual(rep1, { updated: true, count: 1 });
+    // Second reply is idempotent once flagged
+    const repDup = bridgeA.recordCustomerReplySignal({ phoneNumbers: ["9876543210"] });
+    assert.deepEqual(repDup, { updated: false, count: 0 });
+
+    const dashHtml = await fetch(`${url}/dashboard`).then((r) => r.text());
+    const dashToken = dashHtml.match(/"token":"([0-9a-f]{48})"/)?.[1];
+    const snap = await fetch(`${url}/dashboard/data`, {
+      headers: { "X-TTD-Dashboard-Token": dashToken },
+    }).then((r) => r.json());
+
+    const row1 = snap.recentQr.find((r) => r.seq === 1);
+    const row2 = snap.recentQr.find((r) => r.seq === 2);
+    assert.equal(row1.deliveryAck, 3, "early receipt must merge on settle");
+    assert.equal(row1.repliedAt, nowMs);
+    assert.equal(row2.deliveryAck, 4);
+    assert.equal(row2.repliedAt, 0);
+    assert.equal("recipientHash" in row1, false, "internal hash must not leak to browser snapshot");
+    assert.equal("dedupHash" in row1, false, "internal hash must not leak to browser snapshot");
+  } finally {
+    await bridgeA.close();
+  }
+
+  // Reboot bridge against same logsDir and verify deliveryAck + repliedAt persist
+  const bridgeB = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••4406" }),
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    qrHistoryDir: logsDir,
+    nowFn: () => nowMs + 10_000,
+    sendImageFn: async () => ({ messageId: "unused" }),
+    logger: { log() {}, warn() {} },
+  });
+  try {
+    const addrB = await bridgeB.listen();
+    const urlB = `http://127.0.0.1:${addrB.port}`;
+    const dashHtmlB = await fetch(`${urlB}/dashboard`).then((r) => r.text());
+    const dashTokenB = dashHtmlB.match(/"token":"([0-9a-f]{48})"/)?.[1];
+    const snapB = await fetch(`${urlB}/dashboard/data`, {
+      headers: { "X-TTD-Dashboard-Token": dashTokenB },
+    }).then((r) => r.json());
+    const row1 = snapB.recentQr.find((r) => r.seq === 1);
+    const row2 = snapB.recentQr.find((r) => r.seq === 2);
+    assert.equal(row1.deliveryAck, 3);
+    assert.equal(row1.repliedAt, nowMs);
+    assert.equal(row2.deliveryAck, 4);
+    assert.equal(row2.repliedAt, 0);
+  } finally {
+    await bridgeB.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title count, customer focus, Seva analytics, and EOD summary", async () => {
+  const html = renderDashboardHtml({
+    dashboardToken: "test-dash-token-0123456789abcdef0123456789abcdef",
+    initialDateStamp: "2026-12-14",
+    host: "127.0.0.1",
+    port: 3847,
+  });
+
+  // Security check: zero innerHTML anywhere in dashboard source/output
+  assert.equal(html.includes("innerHTML"), false);
+
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.equal(scripts.length, 2);
+  for (let i = 0; i < scripts.length; i += 1) {
+    new vm.Script(scripts[i], { filename: `dashboard-script-${i}.js` });
+  }
+
+  // Extract element IDs referenced in HTML for lightweight DOM simulation
+  const allIds = [...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]);
+  const elementsById = new Map();
+  const elementsByAttr = new Map();
+
+  function makeEl(tagName = "div") {
+    const attrs = new Map();
+    const listeners = new Map();
+    const children = [];
+    const clsSet = new Set();
+    const el = {
+      tagName: tagName.toUpperCase(),
+      hidden: false,
+      disabled: false,
+      value: "",
+      dataset: {},
+      options: children,
+      style: {},
+      classList: {
+        add(c) { if (c) clsSet.add(c); },
+        remove(c) { clsSet.delete(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (clsSet.has(c)) clsSet.delete(c);
+            else clsSet.add(c);
+          } else if (force) clsSet.add(c);
+          else clsSet.delete(c);
+        },
+        contains(c) { return clsSet.has(c); },
+      },
+      set className(v) {
+        clsSet.clear();
+        for (const p of String(v || "").split(/\s+/).filter(Boolean)) clsSet.add(p);
+      },
+      get className() {
+        return Array.from(clsSet).join(" ");
+      },
+      _text: "",
+      get textContent() {
+        if (children.length > 0 && !this._text) {
+          return children.map((c) => c.textContent || "").join("");
+        }
+        return this._text + children.map((c) => c.textContent || "").join("");
+      },
+      set textContent(v) {
+        children.length = 0;
+        this._text = String(v ?? "");
+      },
+      get children() { return children; },
+      appendChild(child) {
+        children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = children.indexOf(child);
+        if (idx >= 0) children.splice(idx, 1);
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (!elementsByAttr.has(k)) elementsByAttr.set(k, new Set());
+        elementsByAttr.get(k).add(el);
+        if (k === "value") el.value = String(v);
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      click() {
+        for (const fn of listeners.get("click") || []) fn({ target: el, preventDefault() {} });
+      },
+      querySelector(sel) {
+        return el.querySelectorAll(sel)[0] || null;
+      },
+      querySelectorAll(sel) {
+        const m = sel.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
+        const out = [];
+        const walk = (node) => {
+          for (const ch of node.children || []) {
+            if (m && ch.getAttribute && ch.getAttribute(m[1]) !== null) {
+              if (m[2] === undefined || ch.getAttribute(m[1]) === m[2]) out.push(ch);
+            }
+            walk(ch);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      scrollIntoView() {},
+    };
+    return el;
+  }
+
+  for (const id of allIds) {
+    elementsById.set(id, makeEl("div"));
+  }
+  const attrMatches = [...html.matchAll(/data-(qr-filter|qr-count|csv-filter|csv-count|theme-choice)="([^"]+)"/g)];
+  for (const m of attrMatches) {
+    const el = makeEl("button");
+    el.setAttribute(`data-${m[1]}`, m[2]);
+  }
+
+  let streamInstance = null;
+  let copiedText = "";
+  const createdIntervals = [];
+  const baseNow = Date.now();
+  const sampleSnap = {
+    ok: true,
+    generatedAt: baseNow,
+    socket: { connected: true, selfPhoneMasked: "••••4406", terminalError: "", linkingQr: null },
+    stats: { queuedCount: 1, maxQueueDepth: 20, minSendIntervalMs: 350, avgSendDurationMs: 900, sentDedupCount: 1, sentTotal: 2, failedTotal: 1, dedupTotal: 0 },
+    queueJobs: [{ jobId: 3, state: "active", queuePosition: 1 }],
+    recentQr: [
+      {
+        seq: 3, status: "SENT", queuePosition: 0,
+        recipientLabel: "+91 98765 43210 (Tarun Shetty)",
+        serviceLabel: "Kalyanotsavam (Srivari Temple)", serviceCode: "ARJITHA", sevaName: "Kalyanotsavam", templeLabel: "Srivari Temple",
+        dateLabel: "24 Dec 2026", slotLabel: "09:00 AM", ticketId: "90810", amountText: "₹1,000",
+        timerText: "Approve payment within 01:30", paymentExpiresAt: baseNow + 90_000,
+        enqueuedAt: baseNow - 20_000, startedAt: baseNow - 19_000, settledAt: baseNow - 18_100, durationMs: 900,
+        dedupHits: 0, deliveryAck: 3, repliedAt: baseNow - 5_000, messageId: "wamid.1", error: "",
+      },
+      {
+        seq: 2, status: "SENT", queuePosition: 0,
+        recipientLabel: "+91 98765 43210 (Tarun Shetty)",
+        serviceLabel: "Special Entry Darshan", serviceCode: "SED", sevaName: "Special Entry Darshan", templeLabel: "",
+        dateLabel: "24 Dec 2026", slotLabel: "10:00 AM", ticketId: "90809", amountText: "₹600",
+        timerText: "Approve payment within 05:00", paymentExpiresAt: baseNow + 240_000,
+        enqueuedAt: baseNow - 90_000, startedAt: baseNow - 89_000, settledAt: baseNow - 88_000, durationMs: 1000,
+        dedupHits: 0, deliveryAck: 4, repliedAt: 0, messageId: "wamid.2", error: "",
+      },
+      {
+        seq: 1, status: "FAILED", queuePosition: 0,
+        recipientLabel: "+91 94480 66778 (Raghav)",
+        serviceLabel: "Sri Padmavathi Darshan", serviceCode: "SPAT", sevaName: "Sri Padmavathi Darshan", templeLabel: "",
+        dateLabel: "25 Dec 2026", slotLabel: "11:00 AM", ticketId: "90808", amountText: "₹300",
+        timerText: "", paymentExpiresAt: 0,
+        enqueuedAt: baseNow - 120_000, startedAt: baseNow - 119_000, settledAt: baseNow - 118_000, durationMs: 1000,
+        dedupHits: 0, deliveryAck: 0, repliedAt: 0, messageId: null, error: "Recipient not registered",
+      },
+    ],
+    bookings: {
+      dateStamp: "2026-12-14",
+      fileName: "bookings-2026-12-14.csv",
+      exists: true,
+      availableDates: ["2026-12-14"],
+      rows: [
+        {
+          recordedAt: "2026-12-14 14:10:00", status: "SUCCESS", service: "Special Entry Darshan",
+          bookingRefNo: "IDJ1412260090809", ticketId: "90809", amountText: "₹600",
+          txnDateTime: "2026-12-14 14:09:50", slotDate: "24 Dec 2026", slotTime: "10:00 AM", routePath: "/sed/booking-details",
+        },
+      ],
+    },
+  };
+
+  const docEl = makeEl("html");
+  const mockDoc = {
+    title: "TTD Booking Monitor — SQL Console",
+    documentElement: docEl,
+    body: makeEl("body"),
+    getElementById(id) { return elementsById.get(id) || null; },
+    createElement(tag) { return makeEl(tag); },
+    createElementNS(_ns, tag) { return makeEl(tag); },
+    createTextNode(t) { return { textContent: String(t ?? ""), children: [] }; },
+    querySelectorAll(sel) {
+      const m = sel.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
+      if (!m) return [];
+      const set = elementsByAttr.get(m[1]);
+      if (!set) return [];
+      const list = Array.from(set);
+      return m[2] === undefined ? list : list.filter((e) => e.getAttribute(m[1]) === m[2]);
+    },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+  };
+
+  const ctx = vm.createContext({
+    document: mockDoc,
+    window: { location: { href: "" } },
+    navigator: { clipboard: { writeText: async (txt) => { copiedText = txt; } } },
+    localStorage: { getItem: () => null, setItem() {} },
+    performance: { now: () => 100 },
+    URLSearchParams,
+    URL: { createObjectURL: () => "blob:1", revokeObjectURL() {} },
+    Blob: class { constructor(parts) { this.parts = parts; } },
+    EventSource: class {
+      constructor() { this.readyState = 1; this._l = {}; streamInstance = this; }
+      addEventListener(k, fn) { (this._l[k] = this._l[k] || []).push(fn); }
+      close() { this.readyState = 2; }
+    },
+    fetch: async () => ({ ok: true, json: async () => sampleSnap }),
+    setTimeout,
+    clearTimeout,
+    setInterval: (fn, ms) => {
+      const id = setInterval(fn, ms);
+      id.unref?.();
+      createdIntervals.push(id);
+      return id;
+    },
+    clearInterval,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Map,
+    Set,
+  });
+
+  try {
+    vm.runInContext(scripts[0], ctx);
+    vm.runInContext(scripts[1], ctx);
+
+    // Emit live snapshot through mocked SSE
+    const listeners = streamInstance._l["snapshot"] || [];
+    assert.equal(listeners.length, 1);
+    listeners[0]({ data: JSON.stringify(sampleSnap) });
+
+    // 1. Dynamic browser title + Needs Attention panel
+    assert.equal(mockDoc.title, "(2 urgent · 1 queued) TTD Booking Monitor");
+    assert.equal(elementsById.get("urgentPanel").hidden, false);
+    assert.equal(elementsById.get("urgentList").children.length, 2);
+
+    // 2. Dedicated whatsapp_status column + customer grouping button + focus banner
+    const qrRows = elementsById.get("qrTableBody").children;
+    assert.equal(qrRows.length, 3);
+    assert.equal(qrRows[0].children.length, 9, "QR table must render 9 columns including whatsapp_status");
+    const waStatusCell = qrRows[0].children[2];
+    const timingCell = qrRows[0].children[8];
+    assert.equal(waStatusCell.textContent.includes("✓✓ delivered"), true);
+    assert.equal(waStatusCell.textContent.includes("💬 replied"), true);
+    assert.equal(timingCell.textContent.includes("✓✓ delivered"), false, "delivery tick must live in dedicated whatsapp_status column");
+    assert.equal(qrRows[2].children[2].textContent.includes("not sent"), true);
+    assert.equal(qrRows[0].textContent.includes("2x"), true);
+
+    // Click customer button in first row to filter both rows for Tarun (col index 3 after whatsapp_status)
+    const recipCellBtn = qrRows[0].children[3].children[0];
+    recipCellBtn.click();
+    assert.equal(elementsById.get("customerFocusBar").hidden, false);
+    assert.equal(elementsById.get("qrTableBody").children.length, 2);
+    elementsById.get("clearCustomerFocusBtn").click();
+    assert.equal(elementsById.get("customerFocusBar").hidden, true);
+    assert.equal(elementsById.get("qrTableBody").children.length, 3);
+
+    // 4. Clicking an urgent expiring card while FAILED filter is active clears incompatible filter & pins row
+    elementsById.get("urgentFilterFailedBtn").click();
+    assert.equal(elementsById.get("qrTableBody").children.length, 1);
+    elementsById.get("urgentList").children[0].click();
+    assert.equal(elementsById.get("qrTableBody").children.length, 3);
+    assert.equal(elementsById.get("qrTableBody").children[0].classList.contains("row-linked"), true);
+
+    // 3. Seva & Temple breakdown panel + Copy EOD Summary (zero PII)
+    elementsById.get("sevaToggleBtn").click();
+    assert.equal(elementsById.get("sevaPanel").hidden, false);
+    assert.equal(elementsById.get("sevaTableBody").children.length, 3);
+
+    elementsById.get("copyEodBtn").click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(copiedText.includes("*TTD Booking EOD Summary — 2026-12-14*"), true);
+    assert.equal(copiedText.includes("Total Collected: ₹600"), true);
+    assert.equal(copiedText.includes("Kalyanotsavam (Srivari Temple)"), true);
+    assert.equal(copiedText.includes("98765"), false, "EOD summary must contain zero phone numbers");
+    assert.equal(copiedText.includes("Tarun"), false, "EOD summary must contain zero customer names");
+  } finally {
+    for (const id of createdIntervals) clearInterval(id);
   }
 });

@@ -4,6 +4,7 @@ auth_info/
 wa-bridge.local.json
 .booking-log-dedup.json
 .sent-qr-dedup.json
+.jid-cache.json
 *.tmp
 logs/
 .DS_Store
