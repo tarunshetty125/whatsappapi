@@ -1,6 +1,8 @@
 const path = require("node:path");
 const pino = require("pino");
 const qrcode = require("qrcode-terminal");
+const QRCode = require("qrcode-terminal/vendor/QRCode");
+const QRErrorCorrectLevel = require("qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel");
 const {
   maskPhone,
   loadOrCreateToken,
@@ -74,11 +76,36 @@ let selfPhoneMasked = "";
 let activeAccountKey = "";
 let currentBridgeToken = "";
 let terminalDisconnectMessage = "";
+let currentLinkingQr = null;
 let reconnectAttempt = 0;
 let reconnectTimer = null;
 let shuttingDown = false;
+let shutdownPromise = null;
 let activeBridge = null;
 const connectionWaiters = new Set();
+
+function buildLinkingQrMatrix(qrText) {
+  const raw = String(qrText || "").trim();
+  if (!raw) return null;
+  try {
+    const model = new QRCode(-1, QRErrorCorrectLevel.L);
+    model.addData(raw);
+    model.make();
+    const size = model.getModuleCount();
+    if (!Number.isInteger(size) || size < 17 || size > 177) return null;
+    const rows = [];
+    for (let r = 0; r < size; r += 1) {
+      let line = "";
+      for (let c = 0; c < size; c += 1) {
+        line += model.isDark(r, c) ? "1" : "0";
+      }
+      rows.push(line);
+    }
+    return { size, rows };
+  } catch (_) {
+    return null;
+  }
+}
 
 function refreshBridgeTokenAndSync(reason = "startup") {
   currentBridgeToken = loadOrCreateToken(__dirname);
@@ -214,6 +241,7 @@ async function startWhatsAppSocket() {
     const { connection, lastDisconnect, qr } = update || {};
     if (qr) {
       terminalDisconnectMessage = "";
+      currentLinkingQr = buildLinkingQrMatrix(qr);
       refreshBridgeTokenAndSync("qr");
       console.log("\n[WA-Bridge] Scan this WhatsApp Linked Devices QR (use a dedicated/spare SIM if available):");
       qrcode.generate(qr, { small: true });
@@ -227,6 +255,7 @@ async function startWhatsAppSocket() {
       activeAccountKey = rawAccount || activeAccountKey;
       isConnected = true;
       terminalDisconnectMessage = "";
+      currentLinkingQr = null;
       reconnectAttempt = 0;
       selfPhoneMasked = maskPhone(rawAccount);
       refreshBridgeTokenAndSync("open");
@@ -238,6 +267,7 @@ async function startWhatsAppSocket() {
     if (connection === "close") {
       isConnected = false;
       selfPhoneMasked = "";
+      currentLinkingQr = null;
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const decision = classifyDisconnectReason(statusCode, DisconnectReason);
       if (decision.clearJidCache) {
@@ -339,6 +369,7 @@ async function main() {
       connected: isConnected,
       selfPhoneMasked,
       terminalError: terminalDisconnectMessage || "",
+      linkingQr: !isConnected && !terminalDisconnectMessage ? currentLinkingQr : null,
     }),
     waitForConnectionFn: () => waitForConnectedSocket(RECONNECT_GRACE_MS),
     sendImageFn: sendQrImage,
@@ -364,15 +395,28 @@ async function main() {
 
   await startWhatsAppSocket();
 
-  const shutdown = async () => {
-    shuttingDown = true;
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    resolveConnectionWaiters(false);
-    try {
-      activeSocket?.end?.(undefined);
-    } catch (_) {}
-    await bridge.close();
-    process.exit(0);
+  const shutdown = () => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      shuttingDown = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (!isConnected) {
+        resolveConnectionWaiters(false);
+      }
+      try {
+        await bridge.beginShutdownDrain({ timeoutMs: SEND_TIMEOUT_MS + 1000 });
+      } catch (_) {}
+      resolveConnectionWaiters(false);
+      try {
+        activeSocket?.end?.(undefined);
+      } catch (_) {}
+      await bridge.close();
+      process.exit(0);
+    })();
+    return shutdownPromise;
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);

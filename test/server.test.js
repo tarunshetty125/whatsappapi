@@ -23,6 +23,8 @@ const {
   createJidResolver,
   classifyDisconnectReason,
   computeReconnectDelayMs,
+  parseSevaMetadata,
+  parsePaymentTimerSeconds,
   formatBufferedTimerText,
   buildCaption,
   parseInrMinorUnits,
@@ -2214,5 +2216,285 @@ test("dashboard rollup aggregates multi-day revenue/counts, tracks dedupHits/sta
   } finally {
     await bridge.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("parseSevaMetadata and parsePaymentTimerSeconds extract short codes, temples, and countdown seconds from WhatsApp details", () => {
+  assert.deepEqual(parseSevaMetadata("Special Entry Darshan"), {
+    serviceCode: "SED",
+    sevaTitle: "Special Entry Darshan",
+    templeLabel: "",
+  });
+  assert.deepEqual(parseSevaMetadata("Sri Padmavathi Darshan"), {
+    serviceCode: "SPAT",
+    sevaTitle: "Sri Padmavathi Darshan",
+    templeLabel: "",
+  });
+  assert.deepEqual(parseSevaMetadata("Kalyanotsavam (Srivari Temple)"), {
+    serviceCode: "ARJITHA",
+    sevaTitle: "Kalyanotsavam",
+    templeLabel: "Srivari Temple",
+  });
+  assert.deepEqual(parseSevaMetadata("Arjitha Seva — Suprabhatam"), {
+    serviceCode: "ARJITHA",
+    sevaTitle: "Suprabhatam",
+    templeLabel: "",
+  });
+  assert.deepEqual(parseSevaMetadata("Accommodation (Tirumala)"), {
+    serviceCode: "ACCOM",
+    sevaTitle: "Accommodation",
+    templeLabel: "Tirumala",
+  });
+  assert.deepEqual(parseSevaMetadata("Angapradakshinam (APD)"), {
+    serviceCode: "APD",
+    sevaTitle: "Angapradakshinam (APD)",
+    templeLabel: "",
+  });
+  assert.deepEqual(parseSevaMetadata("Special Entry Darshan (Sri PAT)"), {
+    serviceCode: "SPAT",
+    sevaTitle: "Special Entry Darshan (Sri PAT)",
+    templeLabel: "",
+  });
+
+  assert.equal(parsePaymentTimerSeconds("Approve payment within 06:12"), 372);
+  assert.equal(parsePaymentTimerSeconds("00:00 mins"), 0);
+  assert.equal(parsePaymentTimerSeconds("Approve payment within 01:65"), null);
+  assert.equal(parsePaymentTimerSeconds(""), null);
+});
+
+test("bridge persists Seva short codes, temple metadata, real paymentExpiresAt timers, and linking QR cleanly for /dashboard", async () => {
+  const { renderDashboardHtml } = require("../lib/dashboard");
+  const htmlSample = renderDashboardHtml({
+    dashboardToken: "tok-seva-timer-1234567890",
+    initialDateStamp: "2026-12-14",
+    host: "127.0.0.1",
+    port: 3847,
+  });
+  const scripts = [...htmlSample.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.equal(scripts.length, 2);
+  for (const code of scripts) {
+    new vm.Script(code, { filename: "dashboard-inline-seva.js" });
+  }
+  for (const flag of ["ALL", "INFLIGHT", "SENT", "AWAITING", "PENDING", "EXPIRED", "FAILED", "DEDUP"]) {
+    assert.ok(htmlSample.includes(`data-qr-filter="${flag}"`), `missing status pill ${flag}`);
+  }
+  assert.ok(htmlSample.includes('id="linkingPanel"'), "linking QR panel must be rendered");
+
+  const appScript = scripts[1];
+  const fnSnippet = appScript.slice(
+    appScript.indexOf("const ACRONYM_PARENS_RE"),
+    appScript.indexOf("async function copyTextWithFeedback"),
+  );
+  const sandbox = {
+    document: {
+      createElementNS: (_ns, tag) => {
+        const attrs = {};
+        const children = [];
+        return {
+          tag,
+          attrs,
+          children,
+          setAttribute: (k, v) => { attrs[k] = v; },
+          appendChild: (c) => { children.push(c); },
+        };
+      },
+    },
+  };
+  vm.runInNewContext(
+    `${fnSnippet}\nglobalThis.__dashHelpers = { parseSevaDisplayInfo, formatShortCodeSummary, classifyQrLifecycle, formatCountdownMmSs, renderLinkingQrSvg };`,
+    sandbox,
+  );
+  const dh = sandbox.__dashHelpers;
+
+  const kalyanoInfo = dh.parseSevaDisplayInfo("Kalyanotsavam (Srivari Temple)", "", "", "", "");
+  assert.equal(kalyanoInfo.shortCode, "ARJITHA");
+  assert.equal(kalyanoInfo.sevaTitle, "Kalyanotsavam");
+  assert.equal(kalyanoInfo.templeLabel, "Srivari Temple");
+
+  const now = 1_700_000_000_000;
+  const activeLife = dh.classifyQrLifecycle(
+    { item: { status: "SENT", paymentExpiresAt: now + 60_000, dedupHits: 2 }, cleanTid: "901", outcome: null },
+    now,
+  );
+  assert.equal(activeLife.isAwaiting, true);
+  assert.equal(activeLife.isExpired, false);
+  assert.equal(activeLife.hasDedup, true);
+
+  const expiredLife = dh.classifyQrLifecycle(
+    { item: { status: "SENT", paymentExpiresAt: now - 1000, dedupHits: 0 }, cleanTid: "901", outcome: null },
+    now,
+  );
+  assert.equal(expiredLife.isAwaiting, false);
+  assert.equal(expiredLife.isExpired, true);
+
+  const settledLife = dh.classifyQrLifecycle(
+    { item: { status: "SENT", paymentExpiresAt: now - 1000 }, cleanTid: "901", outcome: { status: "SUCCESS", bookingRefNo: "AS901" } },
+    now,
+  );
+  assert.equal(settledLife.isExpired, false);
+  assert.equal(dh.formatShortCodeSummary([{ sevaInfo: { shortCode: "SPAT" } }, { sevaInfo: { shortCode: "SED" } }, { sevaInfo: { shortCode: "SPAT" } }]), "SED 1 · SPAT 2");
+
+  const qrSvg = dh.renderLinkingQrSvg({ size: 17, rows: Array(17).fill("1".repeat(17)) });
+  assert.equal(qrSvg.tag, "svg");
+  assert.equal(qrSvg.children.length, 2);
+
+  // Bridge integration: verify /send-qr stores serviceCode, templeLabel, paymentExpiresAt, and /health never leaks linkingQr
+  const masterToken = "master-seva-timer-token-1234567890";
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-seva-timer-"));
+  let baseNow = new Date(2026, 11, 14, 11, 0, 0).getTime();
+  let connectedFlag = false;
+  const linkingMatrix = { size: 17, rows: Array(17).fill("10101010101010101") };
+  const bookingLogger = createBookingCsvLogger({
+    baseDir: tmpDir,
+    nowFn: () => baseNow,
+    logger: { log() {}, warn() {} },
+  });
+
+  const makeBridge = () => createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    getSocketState: () => ({
+      connected: connectedFlag,
+      selfPhoneMasked: connectedFlag ? "••••4406" : "",
+      linkingQr: connectedFlag ? null : linkingMatrix,
+    }),
+    qrHistoryDir: bookingLogger.logsDir,
+    nowFn: () => baseNow,
+    sendImageFn: async () => ({ messageId: "wamid-seva-1" }),
+    logger: { log() {}, warn() {} },
+  });
+
+  const bridge1 = makeBridge();
+  try {
+    const addr1 = await bridge1.listen();
+    const url1 = `http://127.0.0.1:${addr1.port}`;
+    const dashHtml = await fetch(`${url1}/dashboard`).then((r) => r.text());
+    const dashToken = dashHtml.match(/"token":"([0-9a-f]{48})"/)?.[1];
+
+    // While unlinked: /dashboard/data receives linkingQr, /health stays strict
+    const healthRes = await fetch(`${url1}/health`, {
+      headers: { "X-TTD-Bridge-Token": masterToken },
+    }).then((r) => r.json());
+    assert.deepEqual(healthRes, { ok: true, connected: false, selfPhoneMasked: "" });
+
+    const unlinkedDash = await fetch(`${url1}/dashboard/data`, {
+      headers: { "X-TTD-Dashboard-Token": dashToken },
+    }).then((r) => r.json());
+    assert.deepEqual(unlinkedDash.socket.linkingQr, linkingMatrix);
+
+    // Connect socket -> linkingQr clears and /send-qr extracts Seva + temple + real expiry
+    connectedFlag = true;
+    await fetch(`${url1}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Arjun",
+        amountText: "₹1,000",
+        timerText: "Approve payment within 05:30",
+        dedupKey: "kalyano-srivari-1",
+        paymentDetails: {
+          serviceLabel: "Kalyanotsavam (Srivari Temple)",
+          ticketId: "90805",
+          dateLabel: "26 Dec 2026",
+          slotLabel: "06:00 AM",
+        },
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+
+    const liveDash = await fetch(`${url1}/dashboard/data`, {
+      headers: { "X-TTD-Dashboard-Token": dashToken },
+    }).then((r) => r.json());
+    assert.equal(liveDash.socket.linkingQr, null);
+    assert.equal(liveDash.recentQr[0].serviceCode, "ARJITHA");
+    assert.equal(liveDash.recentQr[0].sevaName, "Kalyanotsavam");
+    assert.equal(liveDash.recentQr[0].templeLabel, "Srivari Temple");
+    assert.equal(liveDash.recentQr[0].paymentExpiresAt, baseNow + 330 * 1000);
+  } finally {
+    await bridge1.close();
+  }
+
+  // Restart recovery retains serviceCode, templeLabel, and paymentExpiresAt from disk
+  const bridge2 = makeBridge();
+  try {
+    const addr2 = await bridge2.listen();
+    const url2 = `http://127.0.0.1:${addr2.port}`;
+    const dashHtml2 = await fetch(`${url2}/dashboard`).then((r) => r.text());
+    const dashToken2 = dashHtml2.match(/"token":"([0-9a-f]{48})"/)?.[1];
+    const restored = await fetch(`${url2}/dashboard/data`, {
+      headers: { "X-TTD-Dashboard-Token": dashToken2 },
+    }).then((r) => r.json());
+    assert.equal(restored.recentQr[0].serviceCode, "ARJITHA");
+    assert.equal(restored.recentQr[0].templeLabel, "Srivari Temple");
+    assert.equal(restored.recentQr[0].paymentExpiresAt, baseNow + 330 * 1000);
+  } finally {
+    await bridge2.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("beginShutdownDrain rejects new /send-qr requests with 503 while letting the active send settle cleanly", async () => {
+  const masterToken = "master-drain-token-12345678901234";
+  let releaseActiveSend;
+  let markStarted;
+  const activeStarted = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••4406" }),
+    sendImageFn: async () => {
+      markStarted();
+      await new Promise((resolve) => { releaseActiveSend = resolve; });
+      return { messageId: "wamid-drained-1" };
+    },
+    logger: { log() {}, warn() {} },
+  });
+
+  try {
+    const addr = await bridge.listen();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const inflightPromise = fetch(`${baseUrl}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Tarun",
+        amountText: "₹600",
+        dedupKey: "drain-job-1",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    await activeStarted;
+
+    const drainPromise = bridge.beginShutdownDrain({ timeoutMs: 2000 });
+
+    const rejectedRes = await fetch(`${baseUrl}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543211",
+        contactPerson: "Ravi",
+        amountText: "₹600",
+        dedupKey: "drain-job-2",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    assert.equal(rejectedRes.status, 503);
+
+    releaseActiveSend();
+    const [drainOutcome, okHttp] = await Promise.all([drainPromise, inflightPromise]);
+    assert.deepEqual(drainOutcome, { drained: true, remaining: 0 });
+    assert.equal(okHttp.status, 200);
+    const body = await okHttp.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.messageId, "wamid-drained-1");
+  } finally {
+    await bridge.close();
   }
 });
