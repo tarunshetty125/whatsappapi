@@ -1698,6 +1698,14 @@ test("standalone local SQL dashboard auto-authenticates loopback session, stream
     assert.ok(html.includes("border:1px dashed"), "dashboard UI must match reference 1px dashed blueprint grid styling");
     assert.ok(html.includes("Live QR dispatch queue") && html.includes("qrSummaryBar"));
     assert.ok(html.includes("Daily bookings CSV") && html.includes("csvTableBody") && html.includes("csvSummaryBar"));
+    assert.ok(
+      html.includes("logDateSeg") &&
+      html.includes("qrServiceSeg") &&
+      html.includes("qrDateSeg") &&
+      html.includes("csvServiceSeg") &&
+      html.includes("csvDateSeg"),
+      "dashboard UI must render quick-filter button bars for log dates, Sevas, and Darshan dates"
+    );
     assert.ok(!html.includes("SELECT ") && !html.includes("ORDER BY"), "dashboard UI must use plain professional status text instead of SQL queries");
     assert.ok(
       !html.includes("qrRunBtn") && !html.includes("csvRunBtn") && !html.includes("refreshBtn") && !html.includes("▶ Run"),
@@ -1824,6 +1832,205 @@ test("standalone local SQL dashboard auto-authenticates loopback session, stream
     sseAbort.abort();
   } finally {
     await bridge.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("daily QR dispatch history and counters persist across bridge restarts with interrupted-job recovery, multi-date lookup, and midnight rollover", async () => {
+  const masterToken = "master-qr-persist-token-123456789012";
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-qr-persist-"));
+  let currentNowMs = new Date(2026, 11, 13, 21, 30, 0).getTime();
+  const bookingLogger = createBookingCsvLogger({
+    baseDir: tmpDir,
+    nowFn: () => currentNowMs,
+    logger: { log() {}, warn() {} },
+  });
+
+  const bridge1 = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••1111" }),
+    qrHistoryDir: bookingLogger.logsDir,
+    nowFn: () => currentNowMs,
+    logBookingFn: (entry) => bookingLogger.logBooking(entry),
+    getDashboardBookingsFn: (dateStamp) => bookingLogger.readBookings(dateStamp),
+    sendImageFn: async ({ dedupKey }) => {
+      if (dedupKey === "qr-fail-1") {
+        throw new Error("Simulated send error");
+      }
+      return { messageId: `wamid-${dedupKey}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+  const addr1 = await bridge1.listen();
+  const baseUrl1 = `http://127.0.0.1:${addr1.port}`;
+
+  try {
+    const r1 = await fetch(`${baseUrl1}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Tarun Shetty",
+        amountText: "₹600",
+        dedupKey: "qr-ok-1",
+        paymentDetails: { serviceLabel: "Special Entry Darshan", ticketId: "1001" },
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    assert.equal(r1.status, 200);
+
+    // Repeat click -> blocked duplicate counter saved
+    const rDup = await fetch(`${baseUrl1}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Tarun Shetty",
+        amountText: "₹600",
+        dedupKey: "qr-ok-1",
+        paymentDetails: { serviceLabel: "Special Entry Darshan", ticketId: "1001" },
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    assert.equal(rDup.status, 200);
+
+    // Failed send -> saved as FAILED
+    const rFail = await fetch(`${baseUrl1}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Sita Devi",
+        amountText: "₹500",
+        dedupKey: "qr-fail-1",
+        paymentDetails: { serviceLabel: "Srivari Seva", ticketId: "1002" },
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    assert.equal(rFail.status, 502);
+  } finally {
+    await bridge1.close();
+  }
+
+  // Verify history file exists with 0600 permissions and simulate an interrupted ACTIVE job from crash
+  const day1File = path.join(bookingLogger.logsDir, "qr-history-2026-12-13.json");
+  assert.ok(fs.existsSync(day1File), "daily qr-history file must be created on disk");
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(day1File).mode & 0o777, 0o600);
+  }
+  const diskBeforeRestart = JSON.parse(fs.readFileSync(day1File, "utf8"));
+  assert.equal(diskBeforeRestart.sentTotal, 1);
+  assert.equal(diskBeforeRestart.failedTotal, 1);
+  assert.equal(diskBeforeRestart.dedupTotal, 1);
+  assert.equal(diskBeforeRestart.recentQr.length, 2);
+
+  // Inject an interrupted ACTIVE row to simulate Ctrl+C mid-send before Bridge 2 boots
+  diskBeforeRestart.recentQr.unshift({
+    seq: 9,
+    status: "ACTIVE",
+    recipientLabel: "+91 98765 43210 (Interrupted User)",
+    serviceLabel: "Accommodation",
+    dateLabel: "15 Dec 2026",
+    slotLabel: "09:00 AM",
+    ticketId: "1009",
+    amountText: "₹100",
+    enqueuedAt: currentNowMs - 1000,
+    settledAt: 0,
+    durationMs: null,
+    messageId: null,
+    error: "",
+  });
+  fs.writeFileSync(day1File, JSON.stringify(diskBeforeRestart, null, 2), { mode: 0o600 });
+
+  // Boot Bridge 2 on the same date -> retains SENT + FAILED + interrupted job recovered cleanly + seq continues > 9
+  const bridge2 = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••1111" }),
+    qrHistoryDir: bookingLogger.logsDir,
+    nowFn: () => currentNowMs,
+    logBookingFn: (entry) => bookingLogger.logBooking(entry),
+    getDashboardBookingsFn: (dateStamp) => bookingLogger.readBookings(dateStamp),
+    sendImageFn: async ({ dedupKey }) => ({ messageId: `wamid-${dedupKey}` }),
+    logger: { log() {}, warn() {} },
+  });
+  const addr2 = await bridge2.listen();
+  const baseUrl2 = `http://127.0.0.1:${addr2.port}`;
+
+  try {
+    const dash2Res = await fetch(`${baseUrl2}/dashboard`);
+    const dash2Html = await dash2Res.text();
+    const token2 = dash2Html.match(/"token":"([0-9a-f]{48})"/)?.[1];
+    assert.ok(token2);
+
+    const restoredSnap = await fetch(`${baseUrl2}/dashboard/data`, {
+      headers: { "X-TTD-Dashboard-Token": token2 },
+    }).then((r) => r.json());
+    assert.equal(restoredSnap.stats.sentTotal, 1);
+    assert.equal(restoredSnap.stats.failedTotal, 2);
+    assert.equal(restoredSnap.stats.dedupTotal, 1);
+    assert.equal(restoredSnap.recentQr.length, 3);
+    assert.equal(restoredSnap.recentQr[0].status, "FAILED");
+    assert.match(restoredSnap.recentQr[0].error, /restarted/i);
+
+    // Next send continues seq cleanly (> 9)
+    const rNext = await fetch(`${baseUrl2}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Tarun Shetty",
+        amountText: "₹600",
+        dedupKey: "qr-ok-10",
+        paymentDetails: { serviceLabel: "Special Entry Darshan", ticketId: "1010" },
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    assert.equal(rNext.status, 200);
+
+    // Advance clock across midnight -> new day starts fresh while yesterday remains queryable by date
+    currentNowMs = new Date(2026, 11, 14, 0, 5, 0).getTime();
+    const rDay2 = await fetch(`${baseUrl2}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Arjun Rao",
+        amountText: "₹300",
+        dedupKey: "qr-day2-1",
+        paymentDetails: { serviceLabel: "Special Entry Darshan", ticketId: "2001" },
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    assert.equal(rDay2.status, 200);
+
+    const day2Snap = await fetch(`${baseUrl2}/dashboard/data`, {
+      headers: { "X-TTD-Dashboard-Token": token2 },
+    }).then((r) => r.json());
+    assert.equal(day2Snap.bookings.dateStamp, "2026-12-14");
+    assert.equal(day2Snap.stats.sentTotal, 1);
+    assert.equal(day2Snap.stats.failedTotal, 0);
+    assert.equal(day2Snap.recentQr.length, 1);
+    assert.equal(day2Snap.recentQr[0].seq, 1);
+    assert.ok(day2Snap.bookings.availableDates.includes("2026-12-14"));
+    assert.ok(day2Snap.bookings.availableDates.includes("2026-12-13"));
+
+    const day1Archive = await fetch(`${baseUrl2}/dashboard/data?date=2026-12-13`, {
+      headers: { "X-TTD-Dashboard-Token": token2 },
+    }).then((r) => r.json());
+    assert.equal(day1Archive.stats.sentTotal, 2);
+    assert.equal(day1Archive.stats.failedTotal, 2);
+    assert.equal(day1Archive.stats.dedupTotal, 1);
+    assert.equal(day1Archive.recentQr.length, 4);
+    assert.equal(day1Archive.recentQr[0].seq, 10);
+
+    const logFiles = fs.readdirSync(bookingLogger.logsDir);
+    assert.ok(!logFiles.some((f) => f.endsWith(".tmp")), "no leftover .tmp files in logs dir");
+  } finally {
+    await bridge2.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

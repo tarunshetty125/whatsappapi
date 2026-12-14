@@ -344,6 +344,7 @@ async function main() {
     sendImageFn: sendQrImage,
     resolveJidFn: resolveRecipientJid,
     sentDedupFilePath: SENT_DEDUP_FILE,
+    qrHistoryDir: bookingLogger.logsDir,
     logBookingFn: (entry) => bookingLogger.logBooking(entry),
     getDashboardBookingsFn: (dateStamp) => bookingLogger.readBookings(dateStamp),
   });
