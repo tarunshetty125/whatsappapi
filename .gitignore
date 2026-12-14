@@ -1,6 +1,7 @@
 node_modules/
 auth_info/
 .bridge-token
+wa-bridge.local.json
 .booking-log-dedup.json
 .sent-qr-dedup.json
 *.tmp

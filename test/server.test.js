@@ -2068,7 +2068,7 @@ test("dashboard rollup aggregates multi-day revenue/counts, tracks dedupHits/sta
     appScript.indexOf("function normalizeDarshanDate"),
   );
   const sandbox = {};
-  vm.runInNewContext(`${fnSnippets}\n${escSnippet}\nglobalThis.__out = { classifyServiceFamily, parseInrAmount, formatInr, buildOutcomeByTicketMap, escapeCsvCellBrowser };`, sandbox);
+  vm.runInNewContext(`${fnSnippets}\n${escSnippet}\nglobalThis.__out = { classifyServiceFamily, formatLocalDateStamp, parseInrAmount, formatInr, buildOutcomeByTicketMap, escapeCsvCellBrowser };`, sandbox);
   const helpers = sandbox.__out;
 
   assert.equal(helpers.classifyServiceFamily("Virtual Seva", "", "/virtual-seva/booking-details"), "VIRTUAL", "Virtual Seva must not be misclassified as ARJITHA");
@@ -2078,8 +2078,16 @@ test("dashboard rollup aggregates multi-day revenue/counts, tracks dedupHits/sta
   assert.equal(helpers.classifyServiceFamily("Srivari Hundi", "", "/hundi/booking-details"), "HUNDI");
 
   assert.equal(helpers.parseInrAmount("₹1,500.50"), 1500.5);
+  assert.equal(helpers.parseInrAmount("₹1,23,456.78"), 123456.78);
   assert.equal(helpers.parseInrAmount("₹600"), 600);
+  assert.equal(helpers.parseInrAmount("₹1,23"), 0);
+  assert.equal(helpers.parseInrAmount("₹12,34"), 0);
+  assert.equal(helpers.parseInrAmount("₹1,234,56"), 0);
+  assert.equal(helpers.parseInrAmount("USD 100"), 0);
+  assert.equal(helpers.parseInrAmount("-₹100"), 0);
+  assert.equal(helpers.parseInrAmount("₹1.234"), 0);
   assert.equal(helpers.parseInrAmount(""), 0);
+  assert.equal(helpers.formatLocalDateStamp(new Date(2026, 11, 15, 0, 5, 0).getTime()), "2026-12-15");
   assert.equal(helpers.escapeCsvCellBrowser("=CMD()"), "'=CMD()");
 
   const outcomeMap = helpers.buildOutcomeByTicketMap([
@@ -2258,6 +2266,15 @@ test("parseSevaMetadata and parsePaymentTimerSeconds extract short codes, temple
 
   assert.equal(parsePaymentTimerSeconds("Approve payment within 06:12"), 372);
   assert.equal(parsePaymentTimerSeconds("00:00 mins"), 0);
+  assert.equal(parsePaymentTimerSeconds("Timer-06:12"), 372);
+  assert.equal(formatBufferedTimerText("Timer-06:12"), "Timer-03:42");
+  assert.equal(parsePaymentTimerSeconds("14:18:05 then 06:12"), 372);
+  assert.equal(formatBufferedTimerText("14:18:05 then 06:12"), "14:18:05 then 03:42");
+  assert.equal(parsePaymentTimerSeconds("01:05pm?"), null);
+  assert.equal(parsePaymentTimerSeconds("01:05 pm"), null);
+  assert.equal(parsePaymentTimerSeconds("abc06:12def"), null);
+  assert.equal(parsePaymentTimerSeconds("X06:12"), null);
+  assert.equal(parsePaymentTimerSeconds("06:12xyz"), null);
   assert.equal(parsePaymentTimerSeconds("Approve payment within -01:00"), null);
   assert.equal(parsePaymentTimerSeconds("14:18:05"), null);
   assert.equal(parsePaymentTimerSeconds("Approve payment within 01:65"), null);
@@ -2498,5 +2515,211 @@ test("beginShutdownDrain rejects new /send-qr requests with 503 while letting th
     assert.equal(body.messageId, "wamid-drained-1");
   } finally {
     await bridge.close();
+  }
+});
+
+test("historical views do not falsely crash live overnight jobs, dedupHits persist across restarts/midnight, and async getSocketState respects shutdown drain", async () => {
+  // 1. Overnight active job + dedupHits persisted across midnight & restart
+  const masterToken = "master-audit-fixes-token-1234567890";
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-audit-fixes-"));
+  let nowMs = new Date(2026, 11, 13, 23, 59, 58).getTime();
+  let releaseOvernight;
+  let overnightStartedResolve;
+  const overnightStarted = new Promise((r) => { overnightStartedResolve = r; });
+
+  const makeLogger = () => createBookingCsvLogger({
+    baseDir: tmpDir,
+    nowFn: () => nowMs,
+    logger: { log() {}, warn() {} },
+  });
+
+  const bridgeA = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••4406" }),
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    qrHistoryDir: makeLogger().logsDir,
+    nowFn: () => nowMs,
+    sendImageFn: async ({ dedupKey }) => {
+      if (dedupKey === "overnight-1") {
+        overnightStartedResolve();
+        await new Promise((r) => { releaseOvernight = r; });
+      }
+      return { messageId: `wamid-${dedupKey}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+
+  const addrA = await bridgeA.listen();
+  const urlA = `http://127.0.0.1:${addrA.port}`;
+  const dashHtmlA = await fetch(`${urlA}/dashboard`).then((r) => r.text());
+  const dashTokenA = dashHtmlA.match(/"token":"([0-9a-f]{48})"/)?.[1];
+
+  const overnightHttp = fetch(`${urlA}/send-qr`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+    body: JSON.stringify({
+      whatsappNumber: "9876543210",
+      contactPerson: "Tarun",
+      amountText: "₹600",
+      dedupKey: "overnight-1",
+      paymentDetails: { serviceLabel: "Special Entry Darshan", ticketId: "7001" },
+      qrDataUrl: makeSamplePngDataUrl(),
+    }),
+  });
+  await overnightStarted;
+
+  // Cross midnight while overnight job is still ACTIVE on Day 1
+  nowMs = new Date(2026, 11, 14, 0, 0, 2).getTime();
+  // Trigger Day 2 history initialization via /dashboard/data?date=2026-12-13
+  const day1WhileActive = await fetch(`${urlA}/dashboard/data?date=2026-12-13`, {
+    headers: { "X-TTD-Dashboard-Token": dashTokenA },
+  }).then((r) => r.json());
+  assert.equal(day1WhileActive.recentQr[0].status, "ACTIVE", "live overnight job must NOT be marked FAILED");
+  assert.equal(day1WhileActive.stats.failedTotal, 0);
+
+  // Duplicate while in-flight across midnight updates Day 1 record's dedupHits on disk too
+  const dupWhileInFlight = fetch(`${urlA}/send-qr`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+    body: JSON.stringify({
+      whatsappNumber: "9876543210",
+      contactPerson: "Tarun",
+      amountText: "₹600",
+      dedupKey: "overnight-1",
+      qrDataUrl: makeSamplePngDataUrl(),
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 30));
+
+  releaseOvernight();
+  const [res1, resDup] = await Promise.all([overnightHttp, dupWhileInFlight]);
+  assert.equal(res1.status, 200);
+  assert.equal(resDup.status, 200);
+
+  // Seed an older 3-day-old interrupted history file before Bridge B starts on 2026-12-14
+  const olderDayFile = path.join(makeLogger().logsDir, "qr-history-2026-12-11.json");
+  fs.writeFileSync(
+    olderDayFile,
+    JSON.stringify({
+      dateStamp: "2026-12-11",
+      sentTotal: 0,
+      failedTotal: 0,
+      dedupTotal: 0,
+      recentQr: [
+        {
+          seq: 1,
+          status: "ACTIVE",
+          recipientLabel: "+91 98765 43210 (Older Crash)",
+          serviceLabel: "Special Entry Darshan",
+          ticketId: "7000",
+          amountText: "₹300",
+          enqueuedAt: new Date(2026, 11, 11, 20, 0, 0).getTime(),
+          settledAt: 0,
+          durationMs: null,
+        },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+
+  // Close Bridge A and boot Bridge B on Day 2 (2026-12-14)
+  await bridgeA.close();
+  const bridgeB = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••4406" }),
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    qrHistoryDir: makeLogger().logsDir,
+    nowFn: () => nowMs,
+    sendImageFn: async () => ({ messageId: "unused" }),
+    logger: { log() {}, warn() {} },
+  });
+
+  try {
+    const addrB = await bridgeB.listen();
+    const urlB = `http://127.0.0.1:${addrB.port}`;
+    const dashHtmlB = await fetch(`${urlB}/dashboard`).then((r) => r.text());
+    const dashTokenB = dashHtmlB.match(/"token":"([0-9a-f]{48})"/)?.[1];
+
+    // Send another duplicate of yesterday's pre-restart QR after Bridge B restarts
+    const postRestartDup = await fetch(`${urlB}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Tarun",
+        amountText: "₹600",
+        dedupKey: "overnight-1",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    }).then((r) => r.json());
+    assert.equal(postRestartDup.duplicate, true);
+
+    const day1AfterRestartDup = await fetch(`${urlB}/dashboard/data?date=2026-12-13`, {
+      headers: { "X-TTD-Dashboard-Token": dashTokenB },
+    }).then((r) => r.json());
+    assert.equal(day1AfterRestartDup.recentQr[0].status, "SENT");
+    assert.equal(day1AfterRestartDup.recentQr[0].dedupHits, 2, "both in-flight midnight dup and post-restart dup must persist on archived row");
+
+    const olderRecovered = await fetch(`${urlB}/dashboard/data?date=2026-12-11`, {
+      headers: { "X-TTD-Dashboard-Token": dashTokenB },
+    }).then((r) => r.json());
+    assert.equal(olderRecovered.recentQr[0].status, "FAILED");
+    assert.equal(olderRecovered.stats.failedTotal, 1);
+    const rollupB = await fetch(`${urlB}/dashboard/rollup`, {
+      headers: { "X-TTD-Dashboard-Token": dashTokenB },
+    }).then((r) => r.json());
+    const dec11Rollup = rollupB.days.find((d) => d.dateStamp === "2026-12-11");
+    assert.equal(dec11Rollup.qrFailed, 1, "older recovered archive must match rollup");
+  } finally {
+    await bridgeB.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 2. Async getSocketState must re-check isDraining before enqueuing
+  let resolveSocketCheck;
+  let socketCheckEntered;
+  const enteredPromise = new Promise((r) => { socketCheckEntered = r; });
+  let sendCalls = 0;
+  const asyncBridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    getSocketState: () => {
+      socketCheckEntered();
+      return new Promise((r) => { resolveSocketCheck = r; });
+    },
+    sendImageFn: async () => {
+      sendCalls += 1;
+      return { messageId: "never" };
+    },
+    logger: { log() {}, warn() {} },
+  });
+  try {
+    const addrAsync = await asyncBridge.listen();
+    const urlAsync = `http://127.0.0.1:${addrAsync.port}`;
+    const raceHttp = fetch(`${urlAsync}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Tarun",
+        amountText: "₹600",
+        dedupKey: "async-drain-race",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    await enteredPromise;
+    const drainOut = await asyncBridge.beginShutdownDrain({ timeoutMs: 200 });
+    assert.deepEqual(drainOut, { drained: true, remaining: 0 });
+    resolveSocketCheck({ connected: true, selfPhoneMasked: "••••4406" });
+    const raceRes = await raceHttp;
+    assert.equal(raceRes.status, 503);
+    assert.equal(sendCalls, 0);
+  } finally {
+    await asyncBridge.close();
   }
 });

@@ -68,6 +68,14 @@ function installSignalLogFilter() {
     }
     origInfo(...args);
   };
+  const origWarn = console.warn.bind(console);
+  console.warn = (...args) => {
+    const first = typeof args[0] === "string" ? args[0] : "";
+    if (first === "Closing open session in favor of incoming prekey bundle") {
+      return;
+    }
+    origWarn(...args);
+  };
 }
 
 let activeSocket = null;
