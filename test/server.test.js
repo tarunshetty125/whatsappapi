@@ -2258,6 +2258,8 @@ test("parseSevaMetadata and parsePaymentTimerSeconds extract short codes, temple
 
   assert.equal(parsePaymentTimerSeconds("Approve payment within 06:12"), 372);
   assert.equal(parsePaymentTimerSeconds("00:00 mins"), 0);
+  assert.equal(parsePaymentTimerSeconds("Approve payment within -01:00"), null);
+  assert.equal(parsePaymentTimerSeconds("14:18:05"), null);
   assert.equal(parsePaymentTimerSeconds("Approve payment within 01:65"), null);
   assert.equal(parsePaymentTimerSeconds(""), null);
 });
