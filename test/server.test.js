@@ -2034,3 +2034,185 @@ test("daily QR dispatch history and counters persist across bridge restarts with
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("dashboard rollup aggregates multi-day revenue/counts, tracks dedupHits/startedAt, and inline scripts parse & classify Virtual Seva cleanly", async () => {
+  const { renderDashboardHtml } = require("../lib/dashboard");
+  const htmlSample = renderDashboardHtml({
+    dashboardToken: "tok-sample-1234",
+    initialDateStamp: "2026-12-14",
+    host: "127.0.0.1",
+    port: 3847,
+  });
+
+  // Extract and syntax-check every inline <script> emitted by /dashboard
+  const scripts = [...htmlSample.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.equal(scripts.length, 2, "dashboard HTML should contain theme bootstrap and app script");
+  for (const code of scripts) {
+    new vm.Script(code, { filename: "dashboard-inline.js" });
+  }
+  assert.ok(!htmlSample.includes("new AudioContext") && !htmlSample.includes("Audio("), "sound alert feature must remain excluded");
+  assert.ok(htmlSample.includes('data-qr-filter="AWAITING"'), "awaiting filter button must be present");
+  assert.ok(htmlSample.includes('id="downloadFilteredCsvBtn"'), "filtered CSV export button must be present");
+  assert.ok(htmlSample.includes('id="rollupPanel"'), "multi-day rollup panel must be present");
+
+  // Exercise classifyServiceFamily, parseInrAmount, formatInr, buildOutcomeByTicketMap, escapeCsvCellBrowser inside minimal VM
+  const appScript = scripts[1];
+  const fnSnippets = appScript.slice(
+    appScript.indexOf("function classifyServiceFamily"),
+    appScript.indexOf("async function copyTextWithFeedback"),
+  );
+  const escSnippet = appScript.slice(
+    appScript.indexOf("function escapeCsvCellBrowser"),
+    appScript.indexOf("function normalizeDarshanDate"),
+  );
+  const sandbox = {};
+  vm.runInNewContext(`${fnSnippets}\n${escSnippet}\nglobalThis.__out = { classifyServiceFamily, parseInrAmount, formatInr, buildOutcomeByTicketMap, escapeCsvCellBrowser };`, sandbox);
+  const helpers = sandbox.__out;
+
+  assert.equal(helpers.classifyServiceFamily("Virtual Seva", "", "/virtual-seva/booking-details"), "VIRTUAL", "Virtual Seva must not be misclassified as ARJITHA");
+  assert.equal(helpers.classifyServiceFamily("Kalyanotsavam", "AS123456", "/arjitha-seva/booking-details"), "ARJITHA");
+  assert.equal(helpers.classifyServiceFamily("Sri Padmavathi Ammavari Temple,Tiruchanoor – Slotted Sarva Darshan", "", "/ssdpat/booking-details"), "SPAT");
+  assert.equal(helpers.classifyServiceFamily("Sarva Darshanam", "", "/booking-details"), "SSD");
+  assert.equal(helpers.classifyServiceFamily("Srivari Hundi", "", "/hundi/booking-details"), "HUNDI");
+
+  assert.equal(helpers.parseInrAmount("₹1,500.50"), 1500.5);
+  assert.equal(helpers.parseInrAmount("₹600"), 600);
+  assert.equal(helpers.parseInrAmount(""), 0);
+  assert.equal(helpers.escapeCsvCellBrowser("=CMD()"), "'=CMD()");
+
+  const outcomeMap = helpers.buildOutcomeByTicketMap([
+    { ticketId: "T1", status: "PENDING", bookingRefNo: "IDJ1" },
+    { ticketId: "T1", status: "SUCCESS", bookingRefNo: "IDJ1" },
+    { ticketId: "T2", status: "FAILED", bookingRefNo: "IDJ2" },
+  ]);
+  assert.equal(outcomeMap.get("T1").status, "SUCCESS", "SUCCESS must take precedence over PENDING");
+  assert.equal(outcomeMap.get("T2").status, "FAILED");
+
+  // Bridge integration: startedAt, avgSendDurationMs, dedupHits, and GET /dashboard/rollup across 2 days
+  const masterToken = "master-rollup-token-123456789012";
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-dash-rollup-"));
+  let nowMs = new Date(2026, 11, 13, 14, 0, 0).getTime();
+  const bookingLogger = createBookingCsvLogger({
+    baseDir: tmpDir,
+    nowFn: () => nowMs,
+    logger: { log() {}, warn() {} },
+  });
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••2222" }),
+    qrHistoryDir: bookingLogger.logsDir,
+    nowFn: () => nowMs,
+    logBookingFn: (entry) => bookingLogger.logBooking(entry),
+    getDashboardBookingsFn: (dateStamp) => bookingLogger.readBookings(dateStamp),
+    sendImageFn: async ({ dedupKey }) => {
+      nowMs += 1200;
+      return { messageId: `wamid-${dedupKey}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+
+  try {
+    const addr = await bridge.listen();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const dashHtml = await fetch(`${baseUrl}/dashboard`).then((r) => r.text());
+    const dashToken = dashHtml.match(/"token":"([0-9a-f]{48})"/)?.[1];
+    assert.ok(dashToken);
+
+    // Day 1: 1 sent QR + 1 duplicate click + 1 confirmed booking ₹600
+    await fetch(`${baseUrl}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Tarun",
+        amountText: "₹600",
+        dedupKey: "rollup-k1",
+        paymentDetails: { serviceLabel: "Special Entry Darshan", ticketId: "9001" },
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    const dupRes = await fetch(`${baseUrl}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Tarun",
+        amountText: "₹600",
+        dedupKey: "rollup-k1",
+        paymentDetails: { serviceLabel: "Special Entry Darshan", ticketId: "9001" },
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    }).then((r) => r.json());
+    assert.equal(dupRes.duplicate, true);
+
+    await fetch(`${baseUrl}/log-booking`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", bookingRefNo: "IDJ9001", ticketId: "9001", amountText: "₹600" }),
+    });
+
+    // Day 2: advance midnight, 1 sent QR + 1 SUCCESS ₹1,000 + 1 FAILED ₹300
+    nowMs = new Date(2026, 11, 14, 10, 0, 0).getTime();
+    await fetch(`${baseUrl}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543211",
+        contactPerson: "Ravi",
+        amountText: "₹1000",
+        dedupKey: "rollup-k2",
+        paymentDetails: { serviceLabel: "Arjitha Seva", ticketId: "9002" },
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    await fetch(`${baseUrl}/log-booking`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({ status: "SUCCESS", service: "Arjitha Seva", bookingRefNo: "AS9002", ticketId: "9002", amountText: "₹1,000" }),
+    });
+    await fetch(`${baseUrl}/log-booking`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({ status: "FAILED", service: "Special Entry Darshan", bookingRefNo: "IDJ9003", ticketId: "9003", amountText: "₹300" }),
+    });
+
+    // Auth guard check on /dashboard/rollup
+    const unauthRollup = await fetch(`${baseUrl}/dashboard/rollup`);
+    assert.equal(unauthRollup.status, 401);
+    const crossSiteRollup = await fetch(`${baseUrl}/dashboard/rollup`, {
+      headers: { "X-TTD-Dashboard-Token": dashToken, "Sec-Fetch-Site": "cross-site" },
+    });
+    assert.equal(crossSiteRollup.status, 403);
+
+    const day2Data = await fetch(`${baseUrl}/dashboard/data`, {
+      headers: { "X-TTD-Dashboard-Token": dashToken },
+    }).then((r) => r.json());
+    assert.ok(day2Data.stats.avgSendDurationMs >= 1200);
+    assert.ok(day2Data.recentQr[0].startedAt > 0);
+
+    const day1Data = await fetch(`${baseUrl}/dashboard/data?date=2026-12-13`, {
+      headers: { "X-TTD-Dashboard-Token": dashToken },
+    }).then((r) => r.json());
+    assert.equal(day1Data.recentQr[0].dedupHits, 1);
+
+    const rollup = await fetch(`${baseUrl}/dashboard/rollup`, {
+      headers: { "X-TTD-Dashboard-Token": dashToken },
+    }).then((r) => r.json());
+    assert.equal(rollup.ok, true);
+    assert.equal(rollup.totals.daysCount, 2);
+    assert.equal(rollup.totals.qrSent, 2);
+    assert.equal(rollup.totals.qrDedup, 1);
+    assert.equal(rollup.totals.csvSuccess, 2);
+    assert.equal(rollup.totals.csvFailed, 1);
+    assert.equal(rollup.totals.confirmedInr, 1600);
+    assert.equal(rollup.days[0].dateStamp, "2026-12-14");
+    assert.equal(rollup.days[0].confirmedInr, 1000);
+    assert.equal(rollup.days[1].dateStamp, "2026-12-13");
+    assert.equal(rollup.days[1].confirmedInr, 600);
+  } finally {
+    await bridge.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
