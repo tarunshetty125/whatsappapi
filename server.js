@@ -12,6 +12,7 @@ const {
   createMemoryCacheStore,
   createSentMessageStore,
   createJidResolver,
+  createSocketSessionPrewarmer,
   withTimeout,
   classifyDisconnectReason,
   computeReconnectDelayMs,
@@ -32,6 +33,7 @@ const AUTH_DIR = path.join(__dirname, "auth_info");
 const SENT_DEDUP_FILE = path.join(__dirname, ".sent-qr-dedup.json");
 const JID_CACHE_FILE = path.join(__dirname, ".jid-cache.json");
 const MIN_SEND_INTERVAL_MS = readIntEnv("TTD_BRIDGE_MIN_SEND_INTERVAL_MS", 350, 0, 15000);
+const SEND_JITTER_MS = readIntEnv("TTD_BRIDGE_SEND_JITTER_MS", 750, 0, 15000);
 const JID_CACHE_TTL_MS = readIntEnv("TTD_BRIDGE_JID_CACHE_TTL_MS", 21600000, 1000, 7 * 24 * 60 * 60 * 1000);
 const SEND_TIMEOUT_MS = readIntEnv("TTD_BRIDGE_SEND_TIMEOUT_MS", 8000, 500, 60000);
 const SEND_EXECUTION_TIMEOUT_MS = Math.max(
@@ -57,7 +59,7 @@ async function getBaileys() {
 
 const waLogger = pino({ level: "silent" });
 const msgRetryCounterCache = createMemoryCacheStore({ ttlMs: 60 * 60 * 1000, maxEntries: 500 });
-const userDevicesCache = createMemoryCacheStore({ ttlMs: 10 * 60 * 1000, maxEntries: 200 });
+const userDevicesCache = createMemoryCacheStore({ ttlMs: 60 * 60 * 1000, maxEntries: 500 });
 const placeholderResendCache = createMemoryCacheStore({ ttlMs: 10 * 60 * 1000, maxEntries: 200 });
 const sentMessageStore = createSentMessageStore({ ttlMs: 30 * 60 * 1000, maxEntries: 100 });
 
@@ -88,6 +90,9 @@ let currentBridgeToken = "";
 let terminalDisconnectMessage = "";
 let currentLinkingQr = null;
 let reconnectAttempt = 0;
+let totalReconnects = 0;
+let mediaWarmAt = 0;
+const bridgeStartedAt = Date.now();
 let reconnectTimer = null;
 let shuttingDown = false;
 let shutdownPromise = null;
@@ -135,6 +140,7 @@ const jidResolver = createJidResolver({
   ttlMs: JID_CACHE_TTL_MS,
   maxEntries: 500,
   getAccountKey: () => activeAccountKey || "default",
+  getSecretKey: () => currentBridgeToken || loadOrCreateToken(__dirname),
   cacheFilePath: JID_CACHE_FILE,
   logger: console,
 });
@@ -362,6 +368,16 @@ async function startWhatsAppSocket() {
       reconnectAttempt = 0;
       selfPhoneMasked = maskPhone(rawAccount);
       refreshBridgeTokenAndSync("open");
+      if (typeof sock.refreshMediaConn === "function") {
+        sock.refreshMediaConn(false)
+          .then(() => {
+            if (sock === activeSocket) {
+              mediaWarmAt = Date.now();
+              activeBridge?.notifyDashboardChange?.();
+            }
+          })
+          .catch(() => {});
+      }
       resolveConnectionWaiters(true);
       activeBridge?.notifyDashboardChange?.();
       console.log(`[WA-Bridge] WhatsApp connected (${selfPhoneMasked})`);
@@ -371,6 +387,8 @@ async function startWhatsAppSocket() {
       isConnected = false;
       selfPhoneMasked = "";
       currentLinkingQr = null;
+      mediaWarmAt = 0;
+      totalReconnects += 1;
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const decision = classifyDisconnectReason(statusCode, DisconnectReason);
       if (decision.clearJidCache) {
@@ -390,6 +408,18 @@ async function startWhatsAppSocket() {
   });
 }
 
+const sessionPrewarmer = createSocketSessionPrewarmer({
+  ttlMs: 5 * 60 * 1000,
+  maxEntries: 300,
+  mediaRefreshIntervalMs: 15 * 60 * 1000,
+  isCurrentSocket: (sock) => Boolean(sock && sock === activeSocket && isConnected),
+  getMediaWarmAt: () => mediaWarmAt,
+  onMediaWarm: (ts) => {
+    mediaWarmAt = ts;
+    activeBridge?.notifyDashboardChange?.();
+  },
+});
+
 async function resolveRecipientJid(whatsappNumber, fallbackJid) {
   if (!activeSocket || !isConnected) {
     throw new Error(terminalDisconnectMessage || "WhatsApp socket is not connected");
@@ -398,7 +428,11 @@ async function resolveRecipientJid(whatsappNumber, fallbackJid) {
   const lookupFn = typeof activeSocket.onWhatsApp === "function"
     ? (num) => activeSocket.onWhatsApp(num)
     : null;
-  return jidResolver.resolve(whatsappNumber, lookupFn, fallbackJid);
+  const resolved = await jidResolver.resolve(whatsappNumber, lookupFn, fallbackJid);
+  if (resolved?.verified && resolved?.jid) {
+    sessionPrewarmer.prewarm(activeSocket, resolved.jid);
+  }
+  return resolved;
 }
 
 async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption }) {
@@ -468,6 +502,7 @@ async function main() {
     port: PORT,
     expectedToken: () => currentBridgeToken,
     minSendIntervalMs: MIN_SEND_INTERVAL_MS,
+    maxSendJitterMs: SEND_JITTER_MS,
     maxQueueDepth: MAX_QUEUE_DEPTH,
     sendTimeoutMs: SEND_TIMEOUT_MS,
     sendExecutionTimeoutMs: SEND_EXECUTION_TIMEOUT_MS,
@@ -475,6 +510,9 @@ async function main() {
       connected: isConnected,
       selfPhoneMasked,
       terminalError: terminalDisconnectMessage || "",
+      reconnectCount: totalReconnects,
+      mediaWarmAt,
+      startedAt: bridgeStartedAt,
       linkingQr: !isConnected && !terminalDisconnectMessage ? currentLinkingQr : null,
     }),
     waitForConnectionFn: () => waitForConnectedSocket(RECONNECT_GRACE_MS),
@@ -493,7 +531,7 @@ async function main() {
   console.log(`Local SQL Dashboard:   http://${HOST}:${PORT}/dashboard`);
   console.log("Bridge token loaded from local secure configuration.");
   console.log(
-    `Queue pacing: ${MIN_SEND_INTERVAL_MS}ms | Send timeout: ${SEND_TIMEOUT_MS}ms | JID cache TTL: ${Math.round(JID_CACHE_TTL_MS / 3600000)}h`,
+    `Queue pacing: ${MIN_SEND_INTERVAL_MS}ms (+0..${SEND_JITTER_MS}ms jitter) | Send timeout: ${SEND_TIMEOUT_MS}ms | JID cache TTL: ${Math.round(JID_CACHE_TTL_MS / 3600000)}h`,
   );
   console.log("Shared booking CSV log: logs/bookings-YYYY-MM-DD.csv");
   console.log("The paired extension config is synced locally when available.");

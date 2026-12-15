@@ -21,6 +21,7 @@ const {
   createMemoryCacheStore,
   createSentMessageStore,
   createJidResolver,
+  createSocketSessionPrewarmer,
   classifyDisconnectReason,
   computeReconnectDelayMs,
   parseSevaMetadata,
@@ -45,7 +46,7 @@ function makeSamplePngDataUrl() {
   return `data:image/png;base64,${bytes.toString("base64")}`;
 }
 
-function makeQrPngBuffer(text) {
+function makeQrPngBuffer(text, { invert = false } = {}) {
   const qr = new QRCode(-1, QRErrorCorrectLevel.M);
   qr.addData(text);
   qr.make();
@@ -63,7 +64,7 @@ function makeQrPngBuffer(text) {
       const dark = moduleX >= 0 && moduleY >= 0 && moduleX < modules && moduleY < modules
         ? qr.modules[moduleY][moduleX]
         : false;
-      const value = dark ? 0 : 255;
+      const value = invert ? (dark ? 255 : 0) : (dark ? 0 : 255);
       const offset = (y * size + x) * 4;
       png.data[offset] = value;
       png.data[offset + 1] = value;
@@ -383,16 +384,18 @@ test("verified UPI link is accepted only when it is a standard pay intent with t
   assert.ok(longCaption.endsWith(intent), "caption truncation must never split or drop the verified UPI link");
 });
 
-test("createMemoryCacheStore supports Baileys CacheStore API with TTL and bounded capacity", async () => {
+test("createMemoryCacheStore supports Baileys CacheStore API with TTL and bounded LRU eviction", async () => {
   const store = createMemoryCacheStore({ ttlMs: 120, maxEntries: 2 });
   store.set("k1", 1);
   store.set("k2", 2);
+  // Touch k1 so k2 becomes least-recently-used without extending k1 expiry
+  assert.equal(store.get("k1"), 1);
   store.set("k3", 3);
-  assert.equal(store.get("k1"), undefined);
-  assert.equal(store.get("k2"), 2);
+  assert.equal(store.get("k2"), undefined, "least-recently-used key k2 must be evicted");
+  assert.equal(store.get("k1"), 1);
   assert.equal(store.get("k3"), 3);
-  store.del("k2");
-  assert.equal(store.get("k2"), undefined);
+  store.del("k1");
+  assert.equal(store.get("k1"), undefined);
   await new Promise((r) => setTimeout(r, 140));
   assert.equal(store.get("k3"), undefined);
   store.set("k4", 4);
@@ -3065,7 +3068,7 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
   for (const id of allIds) {
     elementsById.set(id, makeEl("div"));
   }
-  const attrMatches = [...html.matchAll(/data-(qr-filter|qr-count|csv-filter|csv-count|theme-choice)="([^"]+)"/g)];
+  const attrMatches = [...html.matchAll(/data-(qr-filter|qr-count|wa-filter|wa-count|csv-filter|csv-count|theme-choice)="([^"]+)"/g)];
   for (const m of attrMatches) {
     const el = makeEl("button");
     el.setAttribute(`data-${m[1]}`, m[2]);
@@ -3073,13 +3076,37 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
 
   let streamInstance = null;
   let copiedText = "";
+  let queuePausedMock = false;
   const createdIntervals = [];
+  const createdBlobs = [];
+  const createdNotifications = [];
+  const docListeners = new Map();
   const baseNow = Date.now();
   const sampleSnap = {
     ok: true,
     generatedAt: baseNow,
-    socket: { connected: true, selfPhoneMasked: "••••4406", terminalError: "", linkingQr: null },
-    stats: { queuedCount: 1, maxQueueDepth: 20, minSendIntervalMs: 350, avgSendDurationMs: 900, sentDedupCount: 1, sentTotal: 2, failedTotal: 1, dedupTotal: 0 },
+    socket: {
+      connected: true,
+      selfPhoneMasked: "••••4406",
+      terminalError: "",
+      linkingQr: null,
+      reconnectCount: 1,
+      mediaWarmAt: baseNow - 10_000,
+      startedAt: baseNow - 125_000,
+    },
+    stats: {
+      queuedCount: 1,
+      maxQueueDepth: 20,
+      minSendIntervalMs: 350,
+      maxSendJitterMs: 750,
+      avgSendDurationMs: 900,
+      sentDedupCount: 1,
+      sentTotal: 2,
+      failedTotal: 1,
+      dedupTotal: 0,
+      queuePaused: false,
+      startedAt: baseNow - 125_000,
+    },
     queueJobs: [{ jobId: 3, state: "active", queuePosition: 1 }],
     recentQr: [
       {
@@ -3089,7 +3116,8 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
         dateLabel: "24 Dec 2026", slotLabel: "09:00 AM", ticketId: "90810", amountText: "₹1,000",
         timerText: "Approve payment within 01:30", paymentExpiresAt: baseNow + 90_000,
         enqueuedAt: baseNow - 20_000, startedAt: baseNow - 19_000, settledAt: baseNow - 18_100, durationMs: 900,
-        dedupHits: 0, deliveryAck: 3, repliedAt: baseNow - 5_000, messageId: "wamid.1", error: "",
+        dedupHits: 0, deliveryAck: 3, serverAckAt: baseNow - 17_900, deliveredAt: baseNow - 17_500, readAt: 0,
+        repliedAt: baseNow - 5_000, messageId: "wamid.1", error: "",
       },
       {
         seq: 2, status: "SENT", queuePosition: 0,
@@ -3098,7 +3126,8 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
         dateLabel: "24 Dec 2026", slotLabel: "10:00 AM", ticketId: "90809", amountText: "₹600",
         timerText: "Approve payment within 05:00", paymentExpiresAt: baseNow + 240_000,
         enqueuedAt: baseNow - 90_000, startedAt: baseNow - 89_000, settledAt: baseNow - 88_000, durationMs: 1000,
-        dedupHits: 0, deliveryAck: 4, repliedAt: 0, messageId: "wamid.2", error: "",
+        dedupHits: 0, deliveryAck: 4, serverAckAt: baseNow - 87_800, deliveredAt: baseNow - 87_200, readAt: baseNow - 82_000,
+        repliedAt: 0, messageId: "wamid.2", error: "",
       },
       {
         seq: 1, status: "FAILED", queuePosition: 0,
@@ -3107,14 +3136,15 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
         dateLabel: "25 Dec 2026", slotLabel: "11:00 AM", ticketId: "90808", amountText: "₹300",
         timerText: "", paymentExpiresAt: 0,
         enqueuedAt: baseNow - 120_000, startedAt: baseNow - 119_000, settledAt: baseNow - 118_000, durationMs: 1000,
-        dedupHits: 0, deliveryAck: 0, repliedAt: 0, messageId: null, error: "Recipient not registered",
+        dedupHits: 0, deliveryAck: 0, serverAckAt: 0, deliveredAt: 0, readAt: 0, repliedAt: 0,
+        messageId: null, error: "Recipient not registered",
       },
     ],
     bookings: {
       dateStamp: "2026-12-14",
       fileName: "bookings-2026-12-14.csv",
       exists: true,
-      availableDates: ["2026-12-14"],
+      availableDates: ["2026-12-14", "2026-12-13"],
       rows: [
         {
           recordedAt: "2026-12-14 14:10:00", status: "SUCCESS", service: "Special Entry Darshan",
@@ -3130,10 +3160,16 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     title: "TTD Booking Monitor — SQL Console",
     documentElement: docEl,
     body: makeEl("body"),
+    hidden: false,
+    activeElement: null,
     getElementById(id) { return elementsById.get(id) || null; },
     createElement(tag) { return makeEl(tag); },
     createElementNS(_ns, tag) { return makeEl(tag); },
     createTextNode(t) { return { textContent: String(t ?? ""), children: [] }; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
     querySelectorAll(sel) {
       const m = sel.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
       if (!m) return [];
@@ -3144,22 +3180,123 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     },
     querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
   };
+  const storageMap = new Map();
+  class MockNotification {
+    constructor(title, opts) {
+      createdNotifications.push({ title, ...opts });
+    }
+    static async requestPermission() {
+      MockNotification.permission = "granted";
+      return "granted";
+    }
+  }
+  MockNotification.permission = "default";
 
   const ctx = vm.createContext({
     document: mockDoc,
     window: { location: { href: "" } },
+    Notification: MockNotification,
     navigator: { clipboard: { writeText: async (txt) => { copiedText = txt; } } },
-    localStorage: { getItem: () => null, setItem() {} },
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => { storageMap.set(k, String(v)); },
+    },
     performance: { now: () => 100 },
     URLSearchParams,
     URL: { createObjectURL: () => "blob:1", revokeObjectURL() {} },
-    Blob: class { constructor(parts) { this.parts = parts; } },
+    Blob: class {
+      constructor(parts) {
+        this.parts = parts;
+        createdBlobs.push(parts.join(""));
+      }
+    },
     EventSource: class {
       constructor() { this.readyState = 1; this._l = {}; streamInstance = this; }
       addEventListener(k, fn) { (this._l[k] = this._l[k] || []).push(fn); }
       close() { this.readyState = 2; }
     },
-    fetch: async () => ({ ok: true, json: async () => sampleSnap }),
+    fetch: async (rawUrl) => {
+      const u = String(rawUrl || "");
+      if (u.startsWith("/dashboard/queue-control")) {
+        queuePausedMock = !queuePausedMock;
+        return { ok: true, json: async () => ({ ok: true, paused: queuePausedMock, queuedCount: 1 }) };
+      }
+      if (u.startsWith("/dashboard/rollup")) {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            days: [
+              { dateStamp: "2026-12-14", qrSent: 2, qrFailed: 1, qrDedup: 0, csvSuccess: 1, csvFailed: 0, csvPending: 0, csvTotal: 1, confirmedInr: 600 },
+              { dateStamp: "2026-12-13", qrSent: 4, qrFailed: 0, qrDedup: 1, csvSuccess: 3, csvFailed: 1, csvPending: 0, csvTotal: 4, confirmedInr: 1800 },
+            ],
+            totals: { daysCount: 2, qrSent: 6, qrFailed: 1, qrDedup: 1, csvSuccess: 4, csvFailed: 1, csvPending: 0, csvTotal: 5, confirmedInr: 2400 },
+          }),
+        };
+      }
+      if (u.startsWith("/dashboard/search")) {
+        const q = new URLSearchParams(u.split("?")[1] || "").get("q") || "";
+        if (q === "slow") {
+          await new Promise((r) => setTimeout(r, 35));
+          return {
+            ok: true,
+            json: async () => ({
+              ok: true,
+              query: "slow",
+              daysScanned: 2,
+              qrMatches: [{ dayStamp: "2026-12-13", seq: 77, status: "SENT", recipientLabel: "+91 90000 77777 (Stale)", serviceLabel: "Special Entry Darshan", serviceCode: "SED", dateLabel: "23 Dec 2026", ticketId: "88077", amountText: "₹600" }],
+              bookingMatches: [],
+            }),
+          };
+        }
+        if (q === "88077") {
+          return {
+            ok: true,
+            json: async () => ({
+              ok: true,
+              query: "88077",
+              daysScanned: 2,
+              qrMatches: [{ dayStamp: "2026-12-13", seq: 77, status: "SENT", recipientLabel: "+91 91111 77777 (Day1 Buyer)", serviceLabel: "Special Entry Darshan", serviceCode: "SED", dateLabel: "23 Dec 2026", ticketId: "88077", amountText: "₹600" }],
+              bookingMatches: [],
+            }),
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            query: "90809",
+            daysScanned: 2,
+            qrMatches: [{ dayStamp: "2026-12-14", seq: 2, status: "SENT", recipientLabel: "+91 98765 43210 (Tarun Shetty)", serviceLabel: "Special Entry Darshan", serviceCode: "SED", dateLabel: "24 Dec 2026", ticketId: "90809", amountText: "₹600" }],
+            bookingMatches: [{ dayStamp: "2026-12-14", status: "SUCCESS", bookingRefNo: "IDJ1412260090809", ticketId: "90809", service: "Special Entry Darshan", slotDate: "24 Dec 2026", slotTime: "10:00 AM", amountText: "₹600", routePath: "/sed/booking-details" }],
+          }),
+        };
+      }
+      if (u.includes("date=2026-12-13")) {
+        return {
+          ok: true,
+          json: async () => ({
+            ...sampleSnap,
+            stats: { ...sampleSnap.stats, queuePaused: queuePausedMock },
+            recentQr: [
+              {
+                seq: 77, status: "SENT", queuePosition: 0,
+                recipientLabel: "+91 91111 77777 (Day1 Buyer)",
+                serviceLabel: "Special Entry Darshan", serviceCode: "SED", sevaName: "Special Entry Darshan", templeLabel: "",
+                dateLabel: "23 Dec 2026", slotLabel: "08:00 AM", ticketId: "88077", amountText: "₹600",
+                timerText: "", paymentExpiresAt: 0,
+                enqueuedAt: baseNow - 86_400_000, startedAt: baseNow - 86_399_000, settledAt: baseNow - 86_398_000, durationMs: 850,
+                dedupHits: 0, deliveryAck: 3, serverAckAt: baseNow - 86_397_500, deliveredAt: baseNow - 86_397_000, readAt: 0,
+                repliedAt: 0, messageId: "wamid.88077", error: "",
+              },
+            ],
+            bookings: { dateStamp: "2026-12-13", fileName: "bookings-2026-12-13.csv", exists: true, availableDates: ["2026-12-14", "2026-12-13"], rows: [] },
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({ ...sampleSnap, stats: { ...sampleSnap.stats, queuePaused: queuePausedMock } }) };
+    },
+    AbortController,
     setTimeout,
     clearTimeout,
     setInterval: (fn, ms) => {
@@ -3197,11 +3334,16 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     assert.equal(qrRows.length, 3);
     assert.equal(qrRows[0].children.length, 9, "QR table must render 9 columns including whatsapp_status");
     const waStatusCell = qrRows[0].children[2];
+    const waStatusRow2 = qrRows[1].children[2];
     const timingCell = qrRows[0].children[8];
     assert.equal(waStatusCell.textContent.includes("✓✓ delivered"), true);
     assert.equal(waStatusCell.textContent.includes("💬 replied"), true);
+    assert.equal(waStatusCell.children[0].children[0].classList.contains("is-delivered"), true);
+    assert.equal(waStatusCell.children[0].children[1].classList.contains("is-replied"), true);
+    assert.equal(waStatusRow2.children[0].children[0].classList.contains("is-read"), true);
     assert.equal(timingCell.textContent.includes("✓✓ delivered"), false, "delivery tick must live in dedicated whatsapp_status column");
     assert.equal(qrRows[2].children[2].textContent.includes("not sent"), true);
+    assert.equal(qrRows[2].children[2].children[0].children[0].classList.contains("is-failed"), true);
     assert.equal(qrRows[0].textContent.includes("2x"), true);
 
     // Click customer button in first row to filter both rows for Tarun (col index 3 after whatsapp_status)
@@ -3213,17 +3355,127 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     assert.equal(elementsById.get("customerFocusBar").hidden, true);
     assert.equal(elementsById.get("qrTableBody").children.length, 3);
 
-    // 4. Clicking an urgent expiring card while FAILED filter is active clears incompatible filter & pins row
+    // 2b. Clickable whatsapp_status chips & wa quick filter pills
+    const repliedChip = qrRows[0].children[2].children[0].children[1];
+    repliedChip.click();
+    assert.equal(elementsById.get("qrTableBody").children.length, 1);
+    const readPill = mockDoc.querySelector('[data-wa-filter="READ"]');
+    assert.ok(readPill);
+    readPill.click();
+    assert.equal(elementsById.get("qrTableBody").children.length, 1);
+    assert.equal(elementsById.get("qrTableBody").children[0].children[2].textContent.includes("👁 read"), true);
+    const unreadPill = mockDoc.querySelector('[data-wa-filter="UNREAD"]');
+    unreadPill.click();
+    assert.equal(elementsById.get("qrTableBody").children.length, 1);
+    assert.equal(elementsById.get("qrTableBody").children[0].children[2].textContent.includes("✓✓ delivered"), true);
+    mockDoc.querySelector('[data-wa-filter="ALL"]').click();
+    assert.equal(elementsById.get("qrTableBody").children.length, 3);
+
+    // 4. Clicking an urgent expiring card clears FAILED filter, pins row, and expands its 9-step timeline drawer
     elementsById.get("urgentFilterFailedBtn").click();
     assert.equal(elementsById.get("qrTableBody").children.length, 1);
     elementsById.get("urgentList").children[0].click();
+    const afterJumpRows = elementsById.get("qrTableBody").children;
+    assert.equal(afterJumpRows.length, 4, "3 queue rows + 1 expanded timeline drawer");
+    assert.equal(afterJumpRows[0].classList.contains("row-linked"), true);
+    assert.equal(afterJumpRows[1].classList.contains("timeline-row"), true);
+    assert.equal(afterJumpRows[1].textContent.includes("4. Server ACK"), true);
+    assert.equal(afterJumpRows[1].textContent.includes("7. Replied"), true);
+    // Toggle timeline closed via #seq button
+    afterJumpRows[0].children[0].children[0].click();
     assert.equal(elementsById.get("qrTableBody").children.length, 3);
-    assert.equal(elementsById.get("qrTableBody").children[0].classList.contains("row-linked"), true);
 
-    // 3. Seva & Temple breakdown panel + Copy EOD Summary (zero PII)
+    // 5. Telemetry chip, 5-stage Funnel + Seva revenue track, Multi-day SVG chart
+    assert.equal(elementsById.get("telemetryChip").textContent.includes("media:warm"), true);
+    assert.equal(elementsById.get("telemetryChip").textContent.includes("recon:1"), true);
+
     elementsById.get("sevaToggleBtn").click();
     assert.equal(elementsById.get("sevaPanel").hidden, false);
     assert.equal(elementsById.get("sevaTableBody").children.length, 3);
+    assert.equal(elementsById.get("funnelStagesHost").children.length, 5);
+    assert.equal(elementsById.get("funnelStagesHost").children[4].textContent.includes("₹600"), true);
+
+    elementsById.get("rollupToggleBtn").click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(elementsById.get("rollupPanel").hidden, false);
+    const svgEl = elementsById.get("rollupChartHost").children[0];
+    assert.equal(svgEl.tagName, "SVG");
+    assert.equal(svgEl.children.some((c) => c.tagName === "POLYLINE"), true);
+
+    // 6. Queue Pause control, Cross-day search, Compact density, Reconciled CSV, and Ghost Unconfirmed + Silent Notification
+    elementsById.get("queuePauseBtn").click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(elementsById.get("queuePauseBtn").textContent, "resume queue");
+    assert.equal(elementsById.get("kpiQueueSub").textContent.startsWith("PAUSED"), true);
+
+    elementsById.get("searchToggleBtn").click();
+    // Stale slow query followed quickly by 90809 -> newer result must win
+    elementsById.get("globalSearchInput").value = "slow";
+    elementsById.get("globalSearchBtn").click();
+    elementsById.get("globalSearchInput").value = "90809";
+    elementsById.get("globalSearchBtn").click();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(elementsById.get("searchQrList").children.length, 1);
+    assert.equal(elementsById.get("searchQrList").children[0].textContent.includes("#90809"), true);
+    assert.equal(elementsById.get("searchBookingList").children.length, 1);
+
+    // Same-day search hit click must close Search, pin matching row, and expand timeline
+    elementsById.get("searchQrList").children[0].click();
+    assert.equal(elementsById.get("searchPanel").hidden, true);
+    const sameDayPinned = elementsById.get("qrTableBody").children;
+    assert.equal(sameDayPinned.length, 4, "same-day search hit must expand its timeline row");
+    assert.equal(sameDayPinned[1].classList.contains("row-linked"), true);
+    assert.equal(sameDayPinned[2].classList.contains("timeline-row"), true);
+
+    elementsById.get("densityToggleBtn").click();
+    assert.equal(docEl.getAttribute("data-density"), "compact");
+
+    elementsById.get("exportReconciledBtn").click();
+    assert.equal(createdBlobs.length, 1);
+    assert.equal(createdBlobs[0].startsWith("\uFEFF"), true);
+    assert.equal(createdBlobs[0].includes("IDJ1412260090809"), true);
+    assert.equal(createdBlobs[0].includes("WA Delivery Status"), true);
+    assert.equal(createdBlobs[0].includes(",delivered,"), true);
+    assert.equal(createdBlobs[0].includes("delivered unread"), false, "CSV must export clean status label rather than search keyword");
+    assert.equal(createdBlobs[0].includes("server unread"), false);
+
+    // Expired-but-unread row must NOT trigger Ghost Unconfirmed; read expired row MUST trigger
+    await elementsById.get("alertsToggleBtn").click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(elementsById.get("alertsToggleBtn").textContent, "alerts: on");
+    mockDoc.hidden = true;
+    listeners[0]({
+      data: JSON.stringify({
+        ...sampleSnap,
+        recentQr: [
+          {
+            seq: 5, status: "SENT", queuePosition: 0,
+            recipientLabel: "+91 90000 22222 (Unread Buyer)",
+            serviceLabel: "Special Entry Darshan", serviceCode: "SED", sevaName: "Special Entry Darshan", templeLabel: "",
+            dateLabel: "24 Dec 2026", slotLabel: "10:00 AM", ticketId: "90812", amountText: "₹600",
+            timerText: "Approve payment within 02:00", paymentExpiresAt: baseNow - 75_000,
+            enqueuedAt: baseNow - 200_000, startedAt: baseNow - 199_000, settledAt: baseNow - 198_000, durationMs: 900,
+            dedupHits: 0, deliveryAck: 3, serverAckAt: baseNow - 197_500, deliveredAt: baseNow - 197_000, readAt: 0,
+            repliedAt: 0, messageId: "wamid.5", error: "",
+          },
+          {
+            seq: 4, status: "SENT", queuePosition: 0,
+            recipientLabel: "+91 90000 11111 (Ghost Buyer)",
+            serviceLabel: "Special Entry Darshan", serviceCode: "SED", sevaName: "Special Entry Darshan", templeLabel: "",
+            dateLabel: "24 Dec 2026", slotLabel: "10:00 AM", ticketId: "90811", amountText: "₹600",
+            timerText: "Approve payment within 02:00", paymentExpiresAt: baseNow - 75_000,
+            enqueuedAt: baseNow - 200_000, startedAt: baseNow - 199_000, settledAt: baseNow - 198_000, durationMs: 900,
+            dedupHits: 0, deliveryAck: 4, serverAckAt: baseNow - 197_500, deliveredAt: baseNow - 197_000, readAt: baseNow - 180_000,
+            repliedAt: 0, messageId: "wamid.4", error: "",
+          },
+          ...sampleSnap.recentQr,
+        ],
+      }),
+    });
+    assert.equal(elementsById.get("urgentList").textContent.includes("#04"), true);
+    assert.equal(elementsById.get("urgentList").textContent.includes("#05"), false, "unread expired QR must not trigger ghost alert");
+    assert.equal(elementsById.get("urgentList").textContent.includes("? unconfirmed"), true);
+    assert.equal(createdNotifications.some((n) => n.silent === true && n.title.includes("Ghost Outcome")), true);
 
     elementsById.get("copyEodBtn").click();
     await new Promise((r) => setTimeout(r, 10));
@@ -3232,7 +3484,551 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     assert.equal(copiedText.includes("Kalyanotsavam (Srivari Temple)"), true);
     assert.equal(copiedText.includes("98765"), false, "EOD summary must contain zero phone numbers");
     assert.equal(copiedText.includes("Tarun"), false, "EOD summary must contain zero customer names");
+
+    // Cross-day search hit click must preserve focusTicketId & expandedSeq across selectLogDate fetch
+    elementsById.get("searchToggleBtn").click();
+    elementsById.get("globalSearchInput").value = "88077";
+    elementsById.get("globalSearchBtn").click();
+    await new Promise((r) => setTimeout(r, 15));
+    elementsById.get("searchQrList").children[0].click();
+    await new Promise((r) => setTimeout(r, 25));
+    const crossDayRows = elementsById.get("qrTableBody").children;
+    assert.equal(crossDayRows.length, 2, "cross-day search hit must pin row and keep timeline expanded after date switch");
+    assert.equal(crossDayRows[0].classList.contains("row-linked"), true);
+    assert.equal(crossDayRows[1].classList.contains("timeline-row"), true);
   } finally {
     for (const id of createdIntervals) clearInterval(id);
   }
+});
+
+test("queue pause control and randomized jitter enforce safe dispatch and shutdown abort", async () => {
+  const masterToken = "q".repeat(48);
+  const dispatchTimes = [];
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-qctl-"));
+  const logsDir = path.join(tmpDir, "logs");
+
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    minSendIntervalMs: 60,
+    maxSendJitterMs: 40,
+    randomFn: () => 0.5,
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    qrHistoryDir: logsDir,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••4406", reconnectCount: 2, mediaWarmAt: Date.now() }),
+    sendImageFn: async ({ dedupKey }) => {
+      dispatchTimes.push({ dedupKey, at: Date.now() });
+      return { messageId: `wamid.${dedupKey}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+
+  try {
+    const addr = await bridge.listen();
+    const url = `http://127.0.0.1:${addr.port}`;
+    const dashHtml = await fetch(`${url}/dashboard`).then((r) => r.text());
+    const dashToken = dashHtml.match(/"token":"([0-9a-f]{48})"/)?.[1];
+
+    // Auth and cross-site guards
+    const unauth = await fetch(`${url}/dashboard/queue-control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "pause" }),
+    });
+    assert.equal(unauth.status, 401);
+
+    const crossSite = await fetch(`${url}/dashboard/queue-control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Dashboard-Token": dashToken, "Sec-Fetch-Site": "cross-site" },
+      body: JSON.stringify({ action: "pause" }),
+    });
+    assert.equal(crossSite.status, 403);
+
+    // Pause queue -> new /send-qr enters QUEUED and stays paused until resumed
+    const pauseRes = await fetch(`${url}/dashboard/queue-control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Dashboard-Token": dashToken },
+      body: JSON.stringify({ action: "pause" }),
+    }).then((r) => r.json());
+    assert.deepEqual(pauseRes, { ok: true, paused: true, queuedCount: 0 });
+
+    const req1 = fetch(`${url}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Buyer 1",
+        amountText: "₹600",
+        dedupKey: "pause-j1",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(dispatchTimes.length, 0, "paused queue must hold QR before sendMessage dispatch");
+
+    const statusPaused = await fetch(`${url}/send-status?dedupKey=pause-j1`, {
+      headers: { "X-TTD-Bridge-Token": masterToken },
+    }).then((r) => r.json());
+    assert.equal(statusPaused.status, "pending");
+    assert.equal(statusPaused.paused, true);
+
+    // Resume queue -> flushes pending job + second job honors base + jitter gap (>= 75ms)
+    const resumeRes = await fetch(`${url}/dashboard/queue-control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Dashboard-Token": dashToken },
+      body: JSON.stringify({ action: "resume" }),
+    }).then((r) => r.json());
+    assert.equal(resumeRes.paused, false);
+
+    const res1 = await req1;
+    assert.equal(res1.status, 200);
+
+    const res2 = await fetch(`${url}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "919988776655",
+        contactPerson: "Buyer 2",
+        amountText: "₹600",
+        dedupKey: "pause-j2",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    assert.equal(res2.status, 200);
+    assert.equal(dispatchTimes.length, 2);
+    assert.ok(dispatchTimes[1].at - dispatchTimes[0].at >= 70, "send gap must include randomized jitter offset");
+
+    // Re-pause and call beginShutdownDrain -> must abort queued waiter cleanly without sending
+    await fetch(`${url}/dashboard/queue-control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Dashboard-Token": dashToken },
+      body: JSON.stringify({ action: "pause" }),
+    });
+    const req3 = fetch(`${url}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "919111222333",
+        contactPerson: "Buyer 3",
+        amountText: "₹600",
+        dedupKey: "pause-j3",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const drainOut = await bridge.beginShutdownDrain({ timeoutMs: 300 });
+    assert.equal(drainOut.drained, true);
+    const res3 = await req3;
+    assert.ok(res3.status >= 500);
+    assert.equal(dispatchTimes.length, 2, "paused job must not dispatch during shutdown drain");
+  } finally {
+    await bridge.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("monotonic serverAckAt/deliveredAt/readAt timestamps persist and GET /dashboard/search scans multi-day history safely", async () => {
+  const masterToken = "s".repeat(48);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-search-"));
+  const logsDir = path.join(tmpDir, "logs");
+  fs.mkdirSync(logsDir, { recursive: true });
+  let clock = new Date(2026, 11, 13, 11, 0, 0).getTime();
+
+  // Seed historical Day 1 CSV + QR history
+  const csvLogger = createBookingCsvLogger({ baseDir: tmpDir, nowFn: () => clock });
+  await csvLogger.logBooking({
+    status: "SUCCESS",
+    service: "Kalyanotsavam (Srivari Temple)",
+    bookingRefNo: "AS1312260011223",
+    ticketId: "112233",
+    amountText: "₹1,000",
+    slotDate: "20 Dec 2026",
+    slotTime: "06:00 AM",
+    routePath: "/arjitha/booking-details",
+  });
+
+  const bridgeA = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    nowFn: () => clock,
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    qrHistoryDir: logsDir,
+    getDashboardBookingsFn: (dateStamp) => csvLogger.readBookings(dateStamp),
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••4406" }),
+    sendImageFn: async () => ({ messageId: "wamid.life1" }),
+    logger: { log() {}, warn() {} },
+  });
+
+  try {
+    const addrA = await bridgeA.listen();
+    const urlA = `http://127.0.0.1:${addrA.port}`;
+    const sendRes = await fetch(`${urlA}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Sita",
+        paymentDetails: {
+          serviceLabel: "Kalyanotsavam (Srivari Temple)",
+          ticketId: "112233",
+          dateLabel: "20 Dec 2026",
+          slotLabel: "06:00 AM",
+        },
+        amountText: "₹1,000",
+        dedupKey: "search-k1",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    assert.equal(sendRes.status, 200);
+
+    clock += 1000;
+    bridgeA.recordMessageDeliveryStatus({ messageId: "wamid.life1", statusCode: 2 });
+    clock += 1500;
+    bridgeA.recordMessageDeliveryStatus({ messageId: "wamid.life1", statusCode: 3 });
+    clock += 2000;
+    bridgeA.recordMessageDeliveryStatus({ messageId: "wamid.life1", statusCode: 4 });
+    clock += 1000;
+    // Lower status code must never overwrite timestamps or deliveryAck
+    bridgeA.recordMessageDeliveryStatus({ messageId: "wamid.life1", statusCode: 2 });
+  } finally {
+    await bridgeA.close();
+  }
+
+  // Advance clock to Day 2 and boot a fresh bridge
+  clock = new Date(2026, 11, 14, 11, 0, 0).getTime();
+  const bridgeB = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    nowFn: () => clock,
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    qrHistoryDir: logsDir,
+    getDashboardBookingsFn: (dateStamp) => csvLogger.readBookings(dateStamp),
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••4406" }),
+    sendImageFn: async () => ({ messageId: "unused" }),
+    logger: { log() {}, warn() {} },
+  });
+
+  try {
+    const addrB = await bridgeB.listen();
+    const urlB = `http://127.0.0.1:${addrB.port}`;
+    const dashHtml = await fetch(`${urlB}/dashboard`).then((r) => r.text());
+    const dashToken = dashHtml.match(/"token":"([0-9a-f]{48})"/)?.[1];
+
+    const unauthSearch = await fetch(`${urlB}/dashboard/search?q=112233`);
+    assert.equal(unauthSearch.status, 401);
+
+    const shortSearch = await fetch(`${urlB}/dashboard/search?q=a`, {
+      headers: { "X-TTD-Dashboard-Token": dashToken },
+    }).then((r) => r.json());
+    assert.deepEqual(shortSearch.qrMatches, []);
+    assert.deepEqual(shortSearch.bookingMatches, []);
+
+    const crossDaySearch = await fetch(`${urlB}/dashboard/search?q=112233`, {
+      headers: { "X-TTD-Dashboard-Token": dashToken },
+    }).then((r) => r.json());
+    assert.equal(crossDaySearch.ok, true);
+    assert.ok(crossDaySearch.daysScanned >= 1);
+    assert.equal(crossDaySearch.qrMatches.length, 1);
+    assert.equal(crossDaySearch.bookingMatches.length, 1);
+    assert.equal(crossDaySearch.qrMatches[0].dayStamp, "2026-12-13");
+    assert.equal(crossDaySearch.qrMatches[0].deliveryAck, 4);
+    assert.ok(crossDaySearch.qrMatches[0].serverAckAt > 0);
+    assert.ok(crossDaySearch.qrMatches[0].deliveredAt > crossDaySearch.qrMatches[0].serverAckAt);
+    assert.ok(crossDaySearch.qrMatches[0].readAt > crossDaySearch.qrMatches[0].deliveredAt);
+    assert.equal("dedupHash" in crossDaySearch.qrMatches[0], false);
+    assert.equal("recipientHash" in crossDaySearch.qrMatches[0], false);
+    assert.equal(crossDaySearch.bookingMatches[0].bookingRefNo, "AS1312260011223");
+
+    // /dashboard/queue-control validates HTTP method (405) and invalid action (400)
+    const getCtl = await fetch(`${urlB}/dashboard/queue-control`, {
+      headers: { "X-TTD-Dashboard-Token": dashToken },
+    });
+    assert.equal(getCtl.status, 405);
+    const badCtl = await fetch(`${urlB}/dashboard/queue-control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Dashboard-Token": dashToken },
+      body: JSON.stringify({ action: "invalid" }),
+    });
+    assert.equal(badCtl.status, 400);
+  } finally {
+    await bridgeB.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("extractVerifiedUpiPayUrlFromPng decodes both normal and inverted QR PNGs cleanly", () => {
+  const payUrl = "upi://pay?pa=ttd@jio&pn=TTD&tr=TTDREF90809&am=600.00&cu=INR";
+  const normalPng = makeQrPngBuffer(payUrl, { invert: false });
+  const invertedPng = makeQrPngBuffer(payUrl, { invert: true });
+  const normalRes = extractVerifiedUpiPayUrlFromPng(normalPng, "₹600");
+  const invertedRes = extractVerifiedUpiPayUrlFromPng(invertedPng, "₹600");
+  assert.equal(normalRes, payUrl);
+  assert.equal(invertedRes, payUrl);
+});
+
+test("createJidResolver preserves remaining disk TTL across restart, evicts LRU, and binds cipher/hash to secret", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-jid-ttl-lru-"));
+  const cacheFilePath = path.join(tmpDir, ".jid-cache.json");
+  let clock = 1_700_000_000_000;
+
+  try {
+    // 1. Store 60s entry with secret A
+    const rA = createJidResolver({
+      ttlMs: 60_000,
+      maxEntries: 2,
+      getAccountKey: () => "919900112233",
+      getSecretKey: () => "bridge-secret-A",
+      cacheFilePath,
+      nowFn: () => clock,
+      logger: { log() {}, warn() {} },
+    });
+    await rA.resolve("9876543210", async () => [{ exists: true, jid: "919876543210@s.whatsapp.net" }]);
+
+    // 2. Restart at 55s -> disk hit promotes into memory with remaining 5s ONLY (not fresh 60s!)
+    clock += 55_000;
+    const rB = createJidResolver({
+      ttlMs: 60_000,
+      maxEntries: 2,
+      getAccountKey: () => "919900112233",
+      getSecretKey: () => "bridge-secret-A",
+      cacheFilePath,
+      nowFn: () => clock,
+      logger: { log() {}, warn() {} },
+    });
+    const preExpiry = await rB.resolve("9876543210", async () => {
+      throw new Error("should hit promoted cache at 55s");
+    });
+    assert.equal(preExpiry.cached, true);
+
+    // Advance same resolver past original 60s (to 65s) -> must NOT outlive original TTL
+    clock += 10_000;
+    let lateLookups = 0;
+    const postExpiry = await rB.resolve("9876543210", async () => {
+      lateLookups += 1;
+      return [{ exists: true, jid: "919876543210@s.whatsapp.net" }];
+    });
+    assert.equal(postExpiry.cached, false);
+    assert.equal(lateLookups, 1);
+
+    // 3. Different secret must not read entries encrypted/keyed under secret A
+    const wrongSecret = createJidResolver({
+      ttlMs: 60_000,
+      maxEntries: 2,
+      getAccountKey: () => "919900112233",
+      getSecretKey: () => "wrong-secret-B",
+      cacheFilePath,
+      nowFn: () => clock,
+      logger: { log() {}, warn() {} },
+    });
+    let wrongSecretLookups = 0;
+    const wrongRes = await wrongSecret.resolve("9876543210", async () => {
+      wrongSecretLookups += 1;
+      return [{ exists: true, jid: "919876543210@s.whatsapp.net" }];
+    });
+    assert.equal(wrongRes.cached, false);
+    assert.equal(wrongSecretLookups, 1);
+
+    // 4. LRU touch on disk/memory cache keeps most-recently-read entry over oldest unread entry
+    const lruDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-jid-lru-"));
+    try {
+      const lruFile = path.join(lruDir, ".jid-cache.json");
+      const rLru = createJidResolver({
+        ttlMs: 60_000,
+        maxEntries: 2,
+        getAccountKey: () => "919900112233",
+        getSecretKey: () => "lru-sec",
+        cacheFilePath: lruFile,
+        nowFn: () => clock,
+        logger: { log() {}, warn() {} },
+      });
+      await rLru.resolve("9111111111", async () => [{ exists: true, jid: "919111111111@s.whatsapp.net" }]);
+      await rLru.resolve("9222222222", async () => [{ exists: true, jid: "919222222222@s.whatsapp.net" }]);
+      // Touch 9111111111 so 9222222222 becomes least-recently-used
+      assert.equal((await rLru.resolve("9111111111", async () => { throw new Error("should hit"); })).cached, true);
+      await rLru.resolve("9333333333", async () => [{ exists: true, jid: "919333333333@s.whatsapp.net" }]);
+
+      // Reboot and confirm 9111111111 survived while 9222222222 was evicted on disk
+      const rLruReload = createJidResolver({
+        ttlMs: 60_000,
+        maxEntries: 2,
+        getAccountKey: () => "919900112233",
+        getSecretKey: () => "lru-sec",
+        cacheFilePath: lruFile,
+        nowFn: () => clock,
+        logger: { log() {}, warn() {} },
+      });
+      assert.equal((await rLruReload.resolve("9111111111", async () => { throw new Error("9111111111 should remain"); })).cached, true);
+      let evictedLookups = 0;
+      const evictedRes = await rLruReload.resolve("9222222222", async () => {
+        evictedLookups += 1;
+        return [{ exists: true, jid: "919222222222@s.whatsapp.net" }];
+      });
+      assert.equal(evictedRes.cached, false);
+      assert.equal(evictedLookups, 1);
+    } finally {
+      fs.rmSync(lruDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("pausing mid-wait during connection wait or pacing delay holds dispatch until resumed or aborts cleanly on shutdown", async () => {
+  const masterToken = "m".repeat(48);
+  const dispatches = [];
+  let signalConnEntered = null;
+  let releaseConnWait = null;
+  let deferNextConn = true;
+
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    minSendIntervalMs: 120,
+    waitForConnectionFn: () => {
+      if (!deferNextConn) return Promise.resolve(true);
+      deferNextConn = false;
+      signalConnEntered?.();
+      return new Promise((r) => {
+        releaseConnWait = r;
+      });
+    },
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••4406" }),
+    sendImageFn: async ({ dedupKey }) => {
+      dispatches.push(dedupKey);
+      return { messageId: `wamid.${dedupKey}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+
+  try {
+    const addr = await bridge.listen();
+    const url = `http://127.0.0.1:${addr.port}`;
+    const dashHtml = await fetch(`${url}/dashboard`).then((r) => r.text());
+    const dashToken = dashHtml.match(/"token":"([0-9a-f]{48})"/)?.[1];
+
+    // A. Pause while job 1 is blocked inside waitForConnectionFn
+    const connEnteredPromise = new Promise((r) => { signalConnEntered = r; });
+    const req1 = fetch(`${url}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Mid1",
+        amountText: "₹600",
+        dedupKey: "mid-conn-1",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    await connEnteredPromise;
+
+    const pause1 = await fetch(`${url}/dashboard/queue-control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Dashboard-Token": dashToken },
+      body: JSON.stringify({ action: "pause" }),
+    }).then((r) => r.json());
+    assert.equal(pause1.paused, true);
+
+    releaseConnWait(true);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(dispatches, [], "pausing during connection wait must prevent sendImageFn dispatch");
+
+    const req2 = fetch(`${url}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "919988776655",
+        contactPerson: "Mid2",
+        amountText: "₹600",
+        dedupKey: "mid-conn-2",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(dispatches, []);
+
+    await fetch(`${url}/dashboard/queue-control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Dashboard-Token": dashToken },
+      body: JSON.stringify({ action: "resume" }),
+    });
+    assert.equal((await req1).status, 200);
+    assert.equal((await req2).status, 200);
+    assert.deepEqual(dispatches, ["mid-conn-1", "mid-conn-2"]);
+
+    // B. Pause while job 3 is sleeping in the 120ms pacing gap, then shut down -> must abort with 503 and zero dispatch
+    const req3 = fetch(`${url}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify({
+        whatsappNumber: "919111222333",
+        contactPerson: "Mid3",
+        amountText: "₹600",
+        dedupKey: "mid-gap-3",
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    await fetch(`${url}/dashboard/queue-control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Dashboard-Token": dashToken },
+      body: JSON.stringify({ action: "pause" }),
+    });
+    await new Promise((r) => setTimeout(r, 140));
+    assert.deepEqual(dispatches, ["mid-conn-1", "mid-conn-2"], "pausing during pacing gap must block sendImageFn");
+
+    const drainRes = await bridge.beginShutdownDrain({ timeoutMs: 250 });
+    assert.equal(drainRes.drained, true);
+    assert.equal((await req3).status, 503);
+    assert.deepEqual(dispatches, ["mid-conn-1", "mid-conn-2"]);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("createSocketSessionPrewarmer aborts cleanly without stale queries when socket is replaced mid-prewarm", async () => {
+  const staleCalls = [];
+  const freshCalls = [];
+  let finishMediaA;
+  let activeSock = null;
+  let warmTs = 0;
+
+  const sockA = {
+    user: { id: "919900001111:1@s.whatsapp.net" },
+    refreshMediaConn: () => new Promise((r) => { finishMediaA = r; }),
+    getUSyncDevices: async () => { staleCalls.push("devices"); },
+    assertSessions: async () => { staleCalls.push("sessions"); },
+  };
+  const sockB = {
+    user: { id: "919900001111:2@s.whatsapp.net" },
+    refreshMediaConn: async () => { freshCalls.push("media"); },
+    getUSyncDevices: async () => { freshCalls.push("devices"); },
+    assertSessions: async () => { freshCalls.push("sessions"); },
+  };
+  activeSock = sockA;
+
+  const prewarmer = createSocketSessionPrewarmer({
+    isCurrentSocket: (s) => s === activeSock,
+    getMediaWarmAt: () => warmTs,
+    onMediaWarm: (ts) => { warmTs = ts; },
+  });
+
+  const pA = prewarmer.prewarm(sockA, "919876543210@s.whatsapp.net");
+  await new Promise((r) => setTimeout(r, 10));
+  activeSock = sockB;
+  finishMediaA();
+  const okA = await pA;
+
+  assert.equal(okA, false);
+  assert.deepEqual(staleCalls, [], "replaced socket must not run getUSyncDevices or assertSessions");
+  assert.equal(warmTs, 0);
+
+  // Replaced failure must not block fresh sockB prewarm for the same JID
+  const okB = await prewarmer.prewarm(sockB, "919876543210@s.whatsapp.net");
+  assert.equal(okB, true);
+  assert.deepEqual(freshCalls, ["media", "devices", "sessions"]);
+  assert.ok(warmTs > 0);
 });
