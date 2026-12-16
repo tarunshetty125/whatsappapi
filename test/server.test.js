@@ -16,6 +16,7 @@ const {
   loadOrCreateToken,
   syncExtensionBridgeConfig,
   verifyBridgeToken,
+  isAllowedOriginHeader,
   decodePngDataUrl,
   createBridgeServer,
   createMemoryCacheStore,
@@ -4953,5 +4954,168 @@ test("cross-midnight same-outcome dedup suppresses duplicate auto and manual sen
     await bridge.close().catch(() => {});
     if (bridgeB) await bridgeB.close().catch(() => {});
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("direct Chrome navigation to root/localhost/favicon works without bridge token across any profile while API auth and CSRF guards hold", async () => {
+  const token = "direct-browser-access-token-1234567890";
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••4406" }),
+    sendImageFn: async () => ({ messageId: "msg-unused" }),
+    logger: { log() {}, warn() {} },
+  });
+
+  try {
+    const addr = await bridge.listen();
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    // 1. Direct browser root URLs redirect to /dashboard with no X-TTD-Bridge-Token required
+    for (const entryPath of ["/", "/index.html", "/dashboard.html"]) {
+      const redir = await fetch(`${base}${entryPath}`, { redirect: "manual" });
+      assert.equal(redir.status, 302, `${entryPath} should redirect cleanly to /dashboard`);
+      assert.equal(redir.headers.get("location"), "/dashboard");
+    }
+
+    const followedRoot = await fetch(`${base}/`);
+    assert.equal(followedRoot.status, 200);
+    const rootHtml = await followedRoot.text();
+    assert.ok(rootHtml.includes("TTD WhatsApp &amp; Booking Monitor"));
+    assert.equal(rootHtml.includes(token), false, "dashboard HTML must never leak bridge token");
+    const dashToken = rootHtml.match(/"token":"([0-9a-f]{48})"/)[1];
+
+    const headRoot = await fetch(`${base}/`, { method: "HEAD", redirect: "manual" });
+    assert.equal(headRoot.status, 302);
+    const headDash = await fetch(`${base}/dashboard`, { method: "HEAD" });
+    assert.equal(headDash.status, 200);
+    assert.equal(await headDash.text(), "");
+    const favicon = await fetch(`${base}/favicon.ico`);
+    assert.equal(favicon.status, 204);
+
+    // 2. localhost and [::1] Host/Origin work seamlessly for both GET and POST dashboard actions
+    const localhostOrigin = `http://localhost:${addr.port}`;
+    assert.equal(isAllowedOriginHeader(localhostOrigin), true);
+    assert.equal(isAllowedOriginHeader("http://[::1]:3847"), true);
+    assert.equal(isAllowedOriginHeader("http://localhost.evil.com:3847"), false);
+    assert.equal(isAllowedOriginHeader("null"), false);
+
+    const localhostPost = await fetch(`${base}/dashboard/status-control`, {
+      method: "POST",
+      headers: {
+        Origin: localhostOrigin,
+        "Content-Type": "application/json",
+        "X-TTD-Dashboard-Token": dashToken,
+      },
+      body: JSON.stringify({ action: "enable" }),
+    });
+    assert.equal(localhostPost.status, 200);
+    assert.equal(localhostPost.headers.get("access-control-allow-origin"), localhostOrigin);
+    assert.equal((await localhostPost.json()).autoSendBookingStatus, true);
+
+    const rawLocalhostDash = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: addr.port,
+          path: "/dashboard",
+          method: "GET",
+          headers: { Host: `localhost:${addr.port}` },
+        },
+        (res) => {
+          let body = "";
+          res.on("data", (chunk) => { body += chunk; });
+          res.on("end", () => resolve({ status: res.statusCode, body }));
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(rawLocalhostDash.status, 200);
+    assert.ok(rawLocalhostDash.body.includes("TTD WhatsApp &amp; Booking Monitor"));
+
+    // 3. Cross-site CSRF checks and bridge API token checks remain enforced
+    assert.equal((await fetch(`${base}/`, { headers: { "Sec-Fetch-Site": "cross-site" }, redirect: "manual" })).status, 403);
+    assert.equal((await fetch(`${base}/favicon.ico`, { headers: { "Sec-Fetch-Site": "cross-site" } })).status, 403);
+    assert.equal(
+      (await fetch(`${base}/dashboard/status-control`, {
+        method: "POST",
+        headers: { Origin: "http://localhost.evil.com:3847", "Content-Type": "application/json", "X-TTD-Dashboard-Token": dashToken },
+        body: JSON.stringify({ action: "disable" }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await fetch(`${base}/dashboard/status-control`, {
+        method: "POST",
+        headers: { Origin: "https://evil.example.com", "Content-Type": "application/json", "X-TTD-Dashboard-Token": dashToken },
+        body: JSON.stringify({ action: "disable" }),
+      })).status,
+      403,
+    );
+    const unauthHealth = await fetch(`${base}/health`);
+    assert.equal(unauthHealth.status, 401);
+    assert.deepEqual(await unauthHealth.json(), {
+      ok: false,
+      error: "Unauthorized: invalid X-TTD-Bridge-Token",
+    });
+
+    // 4. Stale open dashboard tab auto-reloads once (cooldown-guarded) on 401 after a bridge restart
+    const rendered = renderDashboardHtml({
+      dashboardToken: "stale-dash-token-0123456789abcdef0123456789abcdef",
+      initialDateStamp: "2026-12-14",
+      host: "127.0.0.1",
+      port: addr.port,
+    });
+    const appScript = [...rendered.matchAll(/<script>([\s\S]*?)<\/script>/g)][1][1];
+    const ids = new Set(Array.from(rendered.matchAll(/\bid="([^"]+)"/g), (m) => m[1]));
+    const byId = new Map();
+    const mkEl = () => {
+      const ch = [];
+      return {
+        hidden: false, disabled: false, textContent: "", value: "", className: "", title: "", children: ch, options: ch,
+        classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+        setAttribute() {}, getAttribute: () => null, addEventListener() {}, appendChild(c) { ch.push(c); return c; }, querySelectorAll: () => [], querySelector: () => null,
+      };
+    };
+    for (const id of ids) byId.set(id, mkEl());
+    const docEl = { attrs: new Map(), setAttribute(k, v) { this.attrs.set(k, String(v)); }, getAttribute(k) { return this.attrs.get(k) || null; } };
+    const sessMap = new Map();
+    const lsMap = new Map();
+    const vmIntervals = [];
+    const vmTimeouts = [];
+    let reloadCount = 0;
+    let streamInst = null;
+    const vmCtx = vm.createContext({
+      document: { documentElement: docEl, getElementById: (id) => byId.get(id) || null, querySelectorAll: () => [], querySelector: () => null, createElement: mkEl, createTextNode: (t) => ({ textContent: String(t) }) },
+      window: { location: { href: "", reload() { reloadCount += 1; } } },
+      localStorage: { getItem: (k) => lsMap.get(k) ?? null, setItem: (k, v) => lsMap.set(k, String(v)) },
+      sessionStorage: { getItem: (k) => sessMap.get(k) ?? null, setItem: (k, v) => sessMap.set(k, String(v)) },
+      performance: { now: () => 10 },
+      URLSearchParams,
+      EventSource: class { constructor() { this.readyState = 1; streamInst = this; } addEventListener() {} close() { this.readyState = 2; } },
+      fetch: async () => ({ ok: false, status: 401, json: async () => ({ ok: false }) }),
+      setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); id.unref?.(); vmTimeouts.push(id); return id; },
+      clearTimeout,
+      setInterval: (fn, ms) => { const id = setInterval(fn, ms); id.unref?.(); vmIntervals.push(id); return id; },
+      clearInterval,
+      Date, Math, Number, String, Array, Map, Set,
+    });
+    try {
+      vm.runInContext(appScript, vmCtx);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(reloadCount, 1, "first 401 on stale open tab must trigger one reload");
+      streamInst.readyState = 2;
+      streamInst.onerror();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(reloadCount, 1, "cooldown must prevent infinite reload loops on repeated 401s");
+      assert.equal(byId.get("streamText").textContent, "session reset — refresh page");
+    } finally {
+      vmIntervals.forEach((id) => clearInterval(id));
+      vmTimeouts.forEach((id) => clearTimeout(id));
+    }
+  } finally {
+    await bridge.close().catch(() => {});
   }
 });
