@@ -3388,6 +3388,10 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
 
     const initialCsvRows = elementsById.get("csvTableBody").children;
     assert.equal(initialCsvRows[0].children.length, 11, "CSV table must include wa_notify as column 11");
+    assert.equal(html.includes("<th>payment_status<small>enum</small></th>"), true);
+    assert.equal(initialCsvRows[0].children[2].textContent, "IDJ1412260090809");
+    assert.equal(initialCsvRows[0].children[3].textContent, "90809");
+    assert.equal(initialCsvRows[0].children[4].textContent, "success");
     elementsById.get("statusAutoBtn").click();
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(elementsById.get("statusAutoBtn").textContent, "status auto: on");
