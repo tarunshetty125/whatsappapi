@@ -3377,12 +3377,16 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     assert.equal(elementsById.get("urgentPanel").hidden, false);
     assert.equal(elementsById.get("urgentList").children.length, 2);
 
-    // 2. Dedicated whatsapp_status column + customer grouping button + focus banner
+    // 2. Reordered QR table (#, service, ticket_id, customer_recipient, status, whatsapp_status, ...) + customer focus
     const qrRows = elementsById.get("qrTableBody").children;
     assert.equal(qrRows.length, 3);
     assert.equal(qrRows[0].children.length, 9, "QR table must render 9 columns including whatsapp_status");
-    const waStatusCell = qrRows[0].children[2];
-    const waStatusRow2 = qrRows[1].children[2];
+    assert.equal(qrRows[0].children[1].textContent.includes("Kalyanotsavam"), true);
+    assert.equal(qrRows[0].children[2].textContent.includes("#90810"), true);
+    assert.equal(qrRows[0].children[3].textContent.includes("Tarun Shetty"), true);
+    assert.equal(qrRows[0].children[4].textContent.includes("sent"), true);
+    const waStatusCell = qrRows[0].children[5];
+    const waStatusRow2 = qrRows[1].children[5];
     const timingCell = qrRows[0].children[8];
     assert.equal(waStatusCell.textContent.includes("✓✓ delivered"), true);
     assert.equal(waStatusCell.textContent.includes("💬 replied"), true);
@@ -3390,8 +3394,8 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     assert.equal(waStatusCell.children[0].children[1].classList.contains("is-replied"), true);
     assert.equal(waStatusRow2.children[0].children[0].classList.contains("is-read"), true);
     assert.equal(timingCell.textContent.includes("✓✓ delivered"), false, "delivery tick must live in dedicated whatsapp_status column");
-    assert.equal(qrRows[2].children[2].textContent.includes("not sent"), true);
-    assert.equal(qrRows[2].children[2].children[0].children[0].classList.contains("is-failed"), true);
+    assert.equal(qrRows[2].children[5].textContent.includes("not sent"), true);
+    assert.equal(qrRows[2].children[5].children[0].children[0].classList.contains("is-failed"), true);
     assert.equal(qrRows[0].textContent.includes("2x"), true);
 
     assert.equal(html.includes('class="hd-top"') && html.includes('class="hd-top-right"') && html.includes('class="hd-bar"'), true);
@@ -3443,18 +3447,18 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     assert.equal(elementsById.get("qrTableBody").children.length, 3);
 
     // 2b. Clickable whatsapp_status chips & wa quick filter pills
-    const repliedChip = qrRows[0].children[2].children[0].children[1];
+    const repliedChip = qrRows[0].children[5].children[0].children[1];
     repliedChip.click();
     assert.equal(elementsById.get("qrTableBody").children.length, 1);
     const readPill = mockDoc.querySelector('[data-wa-filter="READ"]');
     assert.ok(readPill);
     readPill.click();
     assert.equal(elementsById.get("qrTableBody").children.length, 1);
-    assert.equal(elementsById.get("qrTableBody").children[0].children[2].textContent.includes("👁 read"), true);
+    assert.equal(elementsById.get("qrTableBody").children[0].children[5].textContent.includes("👁 read"), true);
     const unreadPill = mockDoc.querySelector('[data-wa-filter="UNREAD"]');
     unreadPill.click();
     assert.equal(elementsById.get("qrTableBody").children.length, 1);
-    assert.equal(elementsById.get("qrTableBody").children[0].children[2].textContent.includes("✓✓ delivered"), true);
+    assert.equal(elementsById.get("qrTableBody").children[0].children[5].textContent.includes("✓✓ delivered"), true);
     mockDoc.querySelector('[data-wa-filter="ALL"]').click();
     assert.equal(elementsById.get("qrTableBody").children.length, 3);
 
