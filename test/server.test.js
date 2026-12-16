@@ -1726,10 +1726,11 @@ test("standalone local SQL dashboard auto-authenticates loopback session, stream
       "dashboard UI must define Console, Dark, and White themes"
     );
     assert.ok(
-      html.includes('data-theme-choice="console"') &&
-      html.includes('data-theme-choice="dark"') &&
-      html.includes('data-theme-choice="white"'),
-      "dashboard UI must render theme switcher buttons for Console, Dark, and White"
+      html.includes('id="themeToggleBtn"') &&
+      html.includes('data-theme-current="console"') &&
+      html.includes("THEME_ORDER = ['console', 'dark', 'white']") &&
+      !html.includes("data-theme-choice="),
+      "dashboard UI must render a single Console/Dark/White theme toggle button"
     );
     const dashTokenMatch = html.match(/"token":"([0-9a-f]{48})"/);
     assert.ok(dashTokenMatch, "dashboard HTML must inject ephemeral read-only session token");
@@ -3070,7 +3071,7 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
   for (const id of allIds) {
     elementsById.set(id, makeEl("div"));
   }
-  const attrMatches = [...html.matchAll(/data-(qr-filter|qr-count|wa-filter|wa-count|csv-filter|csv-count|theme-choice)="([^"]+)"/g)];
+  const attrMatches = [...html.matchAll(/data-(qr-filter|qr-count|wa-filter|wa-count|csv-filter|csv-count|csv-notify|csv-notify-count|theme-current)="([^"]+)"/g)];
   for (const m of attrMatches) {
     const el = makeEl("button");
     el.setAttribute(`data-${m[1]}`, m[2]);
@@ -3083,6 +3084,7 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
   const statusJobsMock = [];
   const statusRequests = [];
   const createdIntervals = [];
+  const createdTimeouts = [];
   const createdBlobs = [];
   const createdNotifications = [];
   const docListeners = new Map();
@@ -3337,7 +3339,12 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
       };
     },
     AbortController,
-    setTimeout,
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(fn, ms);
+      id.unref?.();
+      createdTimeouts.push(id);
+      return id;
+    },
     clearTimeout,
     setInterval: (fn, ms) => {
       const id = setInterval(fn, ms);
@@ -3386,21 +3393,44 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     assert.equal(qrRows[2].children[2].children[0].children[0].classList.contains("is-failed"), true);
     assert.equal(qrRows[0].textContent.includes("2x"), true);
 
+    assert.equal(html.includes('class="hd-top"') && html.includes('class="hd-top-right"') && html.includes('class="hd-bar"'), true);
+    assert.ok(
+      html.indexOf('id="themeToggleBtn"') > html.indexOf('class="hd-top"') &&
+      html.indexOf('id="themeToggleBtn"') < html.indexOf('class="hd-bar"'),
+      "single theme toggle button must live in the top-right header row"
+    );
+    assert.equal(docEl.getAttribute("data-theme"), "console");
+    assert.equal(elementsById.get("themeToggleLabel").textContent, "theme: console");
+    assert.equal(elementsById.get("themeToggleBtn").getAttribute("data-theme-current"), "console");
+    assert.equal(elementsById.get("csvAutoModeTag").textContent, "notify: manual");
     const initialCsvRows = elementsById.get("csvTableBody").children;
     assert.equal(initialCsvRows[0].children.length, 11, "CSV table must include wa_notify as column 11");
     assert.equal(html.includes("<th>payment_status<small>enum</small></th>"), true);
     assert.equal(initialCsvRows[0].children[2].textContent, "IDJ1412260090809");
     assert.equal(initialCsvRows[0].children[3].textContent, "90809");
     assert.equal(initialCsvRows[0].children[4].textContent, "success");
+    assert.equal(initialCsvRows[0].children[10].children[0].classList.contains("mini-btn"), true, "clickable wa_notify button must use mini-btn pill");
     elementsById.get("statusAutoBtn").click();
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(elementsById.get("statusAutoBtn").textContent, "status auto: on");
+    assert.equal(elementsById.get("csvAutoModeTag").textContent, "notify: auto ON");
     initialCsvRows[0].children[10].children[0].click();
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(statusRequests[0].ticketId, "90809");
     assert.equal(statusRequests[0].status, "SUCCESS");
     assert.equal(statusRequests[0].dateStamp, "2026-12-14");
     assert.equal(elementsById.get("csvTableBody").children[0].children[10].textContent.includes("queued"), true);
+    assert.equal(elementsById.get("csvSummaryBar").textContent.includes("Queued status msg for #90809"), true);
+    const csvNotifySentBtn = mockDoc.querySelector('[data-csv-notify="SENT"]');
+    const csvNotifyActionBtn = mockDoc.querySelector('[data-csv-notify="ACTION"]');
+    const csvNotifyAllBtn = mockDoc.querySelector('[data-csv-notify="ALL"]');
+    assert.ok(csvNotifySentBtn && csvNotifyActionBtn && csvNotifyAllBtn);
+    csvNotifyActionBtn.click();
+    assert.equal(elementsById.get("csvTableBody").children[0].textContent.includes("0 rows — no booking rows match this query"), true);
+    csvNotifySentBtn.click();
+    assert.equal(elementsById.get("csvTableBody").children.length, 1);
+    csvNotifyAllBtn.click();
+    assert.equal(elementsById.get("csvTableBody").children.length, 1);
 
     // Click customer button in first row to filter both rows for Tarun (col index 3 after whatsapp_status)
     const recipCellBtn = qrRows[0].children[3].children[0];
@@ -3486,6 +3516,41 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     elementsById.get("densityToggleBtn").click();
     assert.equal(docEl.getAttribute("data-density"), "compact");
 
+    // Single top-right theme toggle cycles Console -> Dark -> White -> Console cleanly
+    const themeToggleBtn = elementsById.get("themeToggleBtn");
+    const themeToggleLabel = elementsById.get("themeToggleLabel");
+    themeToggleBtn.click();
+    assert.equal(docEl.getAttribute("data-theme"), "dark");
+    assert.equal(themeToggleLabel.textContent, "theme: dark");
+    assert.equal(themeToggleBtn.getAttribute("data-theme-current"), "dark");
+    assert.equal(storageMap.get("ttd_dash_theme"), "dark");
+    themeToggleBtn.click();
+    assert.equal(docEl.getAttribute("data-theme"), "white");
+    assert.equal(themeToggleLabel.textContent, "theme: white");
+    assert.equal(themeToggleBtn.getAttribute("data-theme-current"), "white");
+    assert.equal(storageMap.get("ttd_dash_theme"), "white");
+    themeToggleBtn.click();
+    assert.equal(docEl.getAttribute("data-theme"), "console");
+    assert.equal(themeToggleLabel.textContent, "theme: console");
+    assert.equal(themeToggleBtn.getAttribute("data-theme-current"), "console");
+    assert.equal(storageMap.get("ttd_dash_theme"), "console");
+    for (const fn of docListeners.get("keydown") || []) {
+      fn({ key: "t", metaKey: false, ctrlKey: false, altKey: false });
+    }
+    assert.equal(docEl.getAttribute("data-theme"), "dark");
+    mockDoc.activeElement = { tagName: "INPUT" };
+    for (const fn of docListeners.get("keydown") || []) {
+      fn({ key: "t", metaKey: false, ctrlKey: false, altKey: false });
+    }
+    assert.equal(docEl.getAttribute("data-theme"), "dark", "typing t inside an input must not cycle theme");
+    mockDoc.activeElement = null;
+    for (const fn of docListeners.get("keydown") || []) {
+      fn({ key: "t", metaKey: false, ctrlKey: false, altKey: false });
+    }
+    assert.equal(docEl.getAttribute("data-theme"), "white");
+    themeToggleBtn.click();
+    assert.equal(docEl.getAttribute("data-theme"), "console");
+
     elementsById.get("exportReconciledBtn").click();
     assert.equal(createdBlobs.length, 1);
     assert.equal(createdBlobs[0].startsWith("\uFEFF"), true);
@@ -3554,6 +3619,7 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     assert.equal(crossDayRows[1].classList.contains("timeline-row"), true);
   } finally {
     for (const id of createdIntervals) clearInterval(id);
+    for (const id of createdTimeouts) clearTimeout(id);
   }
 });
 
