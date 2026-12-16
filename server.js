@@ -435,7 +435,7 @@ async function resolveRecipientJid(whatsappNumber, fallbackJid) {
   return resolved;
 }
 
-async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption }) {
+async function dispatchWhatsAppMessage({ whatsappNumber, jid, content, media = false, onDispatchStart = null }) {
   const resolved = await resolveRecipientJid(whatsappNumber, jid);
   const targetJid = resolved.jid || jid;
 
@@ -449,20 +449,17 @@ async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption }) {
 
   // Safeguard 1: Once sendMessage dispatch begins, never auto-resend on error/timeout.
   try {
-    const rawSendPromise = Promise.resolve().then(() =>
-      activeSocket.sendMessage(
+    const rawSendPromise = Promise.resolve().then(() => {
+      if (typeof onDispatchStart === "function") onDispatchStart();
+      return activeSocket.sendMessage(
         targetJid,
+        content,
         {
-          image: pngBuffer,
-          mimetype: "image/png",
-          caption,
-        },
-        {
-          mediaUploadTimeoutMs: MEDIA_UPLOAD_TIMEOUT_MS,
+          ...(media ? { mediaUploadTimeoutMs: MEDIA_UPLOAD_TIMEOUT_MS } : {}),
           ...(attemptMessageId ? { messageId: attemptMessageId } : {}),
         },
-      ),
-    );
+      );
+    });
     rawSendPromise.catch(() => {});
     const socketDeadlineMs = Math.max(1000, SEND_EXECUTION_TIMEOUT_MS - 1000);
     const sent = await withTimeout(
@@ -493,6 +490,29 @@ async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption }) {
   }
 }
 
+async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption, onDispatchStart = null }) {
+  return dispatchWhatsAppMessage({
+    whatsappNumber,
+    jid,
+    content: {
+      image: pngBuffer,
+      mimetype: "image/png",
+      caption,
+    },
+    media: true,
+    onDispatchStart,
+  });
+}
+
+async function sendStatusMessage({ whatsappNumber, jid, text, onDispatchStart = null }) {
+  return dispatchWhatsAppMessage({
+    whatsappNumber,
+    jid,
+    content: { text },
+    onDispatchStart,
+  });
+}
+
 async function main() {
   installSignalLogFilter();
   refreshBridgeTokenAndSync("startup");
@@ -517,6 +537,8 @@ async function main() {
     }),
     waitForConnectionFn: () => waitForConnectedSocket(RECONNECT_GRACE_MS),
     sendImageFn: sendQrImage,
+    sendTextFn: sendStatusMessage,
+    autoSendBookingStatus: process.env.TTD_BRIDGE_AUTO_STATUS_SEND === "1",
     resolveJidFn: resolveRecipientJid,
     sentDedupFilePath: SENT_DEDUP_FILE,
     qrHistoryDir: bookingLogger.logsDir,

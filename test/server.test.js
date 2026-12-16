@@ -32,6 +32,8 @@ const {
   validateVerifiedUpiPayUrl,
   extractVerifiedUpiPayUrlFromPng,
   parseAndValidateBookingLogRequest,
+  buildBookingStatusMessage,
+  bookingStatusKey,
 } = require("../lib/bridge-core");
 const {
   CSV_HEADERS,
@@ -3077,6 +3079,9 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
   let streamInstance = null;
   let copiedText = "";
   let queuePausedMock = false;
+  let statusAutoMock = false;
+  const statusJobsMock = [];
+  const statusRequests = [];
   const createdIntervals = [];
   const createdBlobs = [];
   const createdNotifications = [];
@@ -3140,6 +3145,11 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
         messageId: null, error: "Recipient not registered",
       },
     ],
+    bookingStatus: {
+      autoSend: false,
+      recipients: ["90809", "90810"],
+      jobs: statusJobsMock,
+    },
     bookings: {
       dateStamp: "2026-12-14",
       fileName: "bookings-2026-12-14.csv",
@@ -3215,8 +3225,30 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
       addEventListener(k, fn) { (this._l[k] = this._l[k] || []).push(fn); }
       close() { this.readyState = 2; }
     },
-    fetch: async (rawUrl) => {
+    fetch: async (rawUrl, options = {}) => {
       const u = String(rawUrl || "");
+      if (u.startsWith("/dashboard/status-control")) {
+        statusAutoMock = !statusAutoMock;
+        return { ok: true, json: async () => ({ ok: true, autoSendBookingStatus: statusAutoMock, queuePaused: queuePausedMock, queuedCount: 0 }) };
+      }
+      if (u.startsWith("/dashboard/send-booking-status")) {
+        const body = JSON.parse(options.body || "{}");
+        statusRequests.push(body);
+        const job = {
+          ticketId: body.ticketId,
+          outcome: body.status,
+          state: "QUEUED",
+          sourceDateStamp: body.dateStamp,
+          messageId: null,
+          deliveryAck: 0,
+          dispatchStarted: false,
+          retryable: false,
+          stalled: false,
+          attempt: 1,
+        };
+        statusJobsMock.splice(0, statusJobsMock.length, job);
+        return { ok: true, json: async () => ({ ok: true, duplicate: false, job }) };
+      }
       if (u.startsWith("/dashboard/queue-control")) {
         queuePausedMock = !queuePausedMock;
         return { ok: true, json: async () => ({ ok: true, paused: queuePausedMock, queuedCount: 1 }) };
@@ -3278,6 +3310,7 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
           json: async () => ({
             ...sampleSnap,
             stats: { ...sampleSnap.stats, queuePaused: queuePausedMock },
+            bookingStatus: { ...sampleSnap.bookingStatus, autoSend: statusAutoMock },
             recentQr: [
               {
                 seq: 77, status: "SENT", queuePosition: 0,
@@ -3294,7 +3327,14 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
           }),
         };
       }
-      return { ok: true, json: async () => ({ ...sampleSnap, stats: { ...sampleSnap.stats, queuePaused: queuePausedMock } }) };
+      return {
+        ok: true,
+        json: async () => ({
+          ...sampleSnap,
+          stats: { ...sampleSnap.stats, queuePaused: queuePausedMock },
+          bookingStatus: { ...sampleSnap.bookingStatus, autoSend: statusAutoMock },
+        }),
+      };
     },
     AbortController,
     setTimeout,
@@ -3345,6 +3385,18 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     assert.equal(qrRows[2].children[2].textContent.includes("not sent"), true);
     assert.equal(qrRows[2].children[2].children[0].children[0].classList.contains("is-failed"), true);
     assert.equal(qrRows[0].textContent.includes("2x"), true);
+
+    const initialCsvRows = elementsById.get("csvTableBody").children;
+    assert.equal(initialCsvRows[0].children.length, 11, "CSV table must include wa_notify as column 11");
+    elementsById.get("statusAutoBtn").click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(elementsById.get("statusAutoBtn").textContent, "status auto: on");
+    initialCsvRows[0].children[10].children[0].click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(statusRequests[0].ticketId, "90809");
+    assert.equal(statusRequests[0].status, "SUCCESS");
+    assert.equal(statusRequests[0].dateStamp, "2026-12-14");
+    assert.equal(elementsById.get("csvTableBody").children[0].children[10].textContent.includes("queued"), true);
 
     // Click customer button in first row to filter both rows for Tarun (col index 3 after whatsapp_status)
     const recipCellBtn = qrRows[0].children[3].children[0];
@@ -4031,4 +4083,805 @@ test("createSocketSessionPrewarmer aborts cleanly without stale queries when soc
   assert.equal(okB, true);
   assert.deepEqual(freshCalls, ["media", "devices", "sessions"]);
   assert.ok(warmTs > 0);
+});
+
+test("booking status auto/manual dispatch dedups outcomes and preserves privacy", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-booking-status-"));
+  const token = "booking-status-token-123456";
+  const now = { value: new Date(2026, 11, 14, 23, 59, 50).getTime() };
+  const sentTexts = [];
+  const logger = createBookingCsvLogger({ baseDir: tmpDir, nowFn: () => now.value, logger: { log() {}, warn() {} } });
+  const makeBridge = () => createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    autoSendBookingStatus: true,
+    nowFn: () => now.value,
+    qrHistoryDir: logger.logsDir,
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    logBookingFn: (entry) => logger.logBooking(entry),
+    getDashboardBookingsFn: (day) => logger.readBookings(day),
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••3210" }),
+    sendImageFn: async () => ({ messageId: "qr-status-1" }),
+    sendTextFn: async ({ text, onDispatchStart, dedupKey }) => {
+      onDispatchStart();
+      sentTexts.push({ text, dedupKey });
+      return { messageId: `status-${sentTexts.length}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+  const bridge = makeBridge();
+  let bridgeB;
+  try {
+    const addr = await bridge.listen();
+    const base = `http://127.0.0.1:${addr.port}`;
+    const headers = { "Content-Type": "application/json", "X-TTD-Bridge-Token": token };
+    const qrRes = await fetch(`${base}/send-qr`, {
+      method: "POST", headers,
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Buyer",
+        amountText: "₹600",
+        dedupKey: "qr-status-1",
+        paymentDetails: { serviceLabel: "Special Entry Darshan", ticketId: "AbC123", dateLabel: "20 Dec 2026", slotLabel: "09:00 AM" },
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    assert.equal(qrRes.status, 200);
+    const successRes = await fetch(`${base}/log-booking`, {
+      method: "POST", headers,
+      body: JSON.stringify({ status: "FAILED", service: "Special Entry Darshan", ticketId: "aBc123", bookingRefNo: "IDJ123", amountText: "₹600" }),
+    });
+    assert.equal(successRes.status, 200);
+    await new Promise((r) => setTimeout(r, 30));
+    const repeat = await fetch(`${base}/log-booking`, {
+      method: "POST", headers,
+      body: JSON.stringify({ status: "FAILED", service: "Special Entry Darshan", ticketId: "ABC123", bookingRefNo: "IDJ123", amountText: "₹600" }),
+    });
+    assert.equal((await repeat.json()).duplicate, true);
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers,
+      body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "ABC123", amountText: "₹600" }),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(sentTexts.length, 2, "SUCCESS and FAILED must use distinct status jobs");
+    assert.ok(sentTexts[0].text.includes("TTD BOOKING / PAYMENT FAILED"));
+    assert.ok(sentTexts[1].text.includes("TTD BOOKING CONFIRMED"));
+
+    const snap = await (await fetch(`${base}/dashboard/data`, { headers })).json();
+    assert.equal(snap.bookingStatus.jobs.length, 2);
+    assert.deepEqual(new Set(snap.bookingStatus.jobs.map((j) => j.outcome)), new Set(["SUCCESS", "FAILED"]));
+    assert.ok(snap.bookingStatus.jobs.every((j) => j.ticketId === "ABC123" && j.state === "SENT" && j.dispatchStarted));
+    assert.ok(snap.bookingStatus.recipients.includes("ABC123"));
+    assert.equal(JSON.stringify(snap.bookingStatus).includes("recipientHash"), false);
+    assert.equal(JSON.stringify(snap.bookingStatus).includes("dedupHash"), false);
+
+    bridge.recordMessageDeliveryStatus({ messageId: "status-1", statusCode: 4 });
+    bridge.recordMessageDeliveryStatus({ messageId: "status-1", statusCode: 3 });
+    const ackSnap = await (await fetch(`${base}/dashboard/data`, { headers })).json();
+    assert.equal(ackSnap.bookingStatus.jobs.find((j) => j.messageId === "status-1").deliveryAck, 4);
+
+    const pending = await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers, body: JSON.stringify({ ticketId: "abc123", status: "PENDING" }),
+    });
+    assert.equal(pending.status, 200);
+    assert.equal((await pending.json()).reason, "PENDING");
+
+    const historyText = fs.readFileSync(path.join(logger.logsDir, "booking-status-2026-12-14.json"), "utf8");
+    assert.equal(historyText.includes("9876543210"), false);
+    assert.equal(historyText.includes("Buyer"), false);
+    assert.equal(historyText.includes("@s.whatsapp.net"), false);
+
+    await bridge.close();
+    now.value += 16 * 60 * 1000;
+    bridgeB = makeBridge();
+    const addrB = await bridgeB.listen();
+    const baseB = `http://127.0.0.1:${addrB.port}`;
+    const duplicate = await fetch(`${baseB}/dashboard/send-booking-status`, {
+      method: "POST", headers, body: JSON.stringify({ ticketId: "AbC123", status: "SUCCESS", dateStamp: "2026-12-14" }),
+    });
+    assert.equal(duplicate.status, 200);
+    assert.equal((await duplicate.json()).duplicate, true);
+    assert.equal(sentTexts.length, 2, "full-day persisted dedup must outlive QR's 15m TTL");
+  } finally {
+    await bridge.close().catch(() => {});
+    if (bridgeB) await bridgeB.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const formatted = buildBookingStatusMessage(
+    { status: "FAILED", ticketId: "T1" },
+    { serviceLabel: "Special Entry Darshan", dateLabel: "20 Dec 2026", slotLabel: "09:00 AM", amountText: "₹600", contactPerson: "Buyer" },
+  );
+  assert.ok(formatted.includes("20 Dec 2026"));
+  assert.ok(formatted.includes("09:00 AM"));
+  assert.ok(formatted.includes("₹600"));
+  assert.equal(buildBookingStatusMessage({ status: "PENDING", ticketId: "T1" }, {}), "");
+  assert.equal(bookingStatusKey("#aBc123", "SUCCESS"), "ABC123:SUCCESS");
+});
+
+test("booking status retry boundary permits only pre-dispatch failures and merges late success", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-status-retry-"));
+  const token = "status-retry-token-123456";
+  const now = { value: new Date(2026, 11, 14, 12, 0, 0).getTime() };
+  const logger = createBookingCsvLogger({ baseDir: tmpDir, nowFn: () => now.value, logger: { log() {}, warn() {} } });
+  let mode = "pre-fail";
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    nowFn: () => now.value,
+    qrHistoryDir: logger.logsDir,
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    logBookingFn: (entry) => logger.logBooking(entry),
+    getDashboardBookingsFn: (day) => logger.readBookings(day),
+    getSocketState: () => ({ connected: true }),
+    sendExecutionTimeoutMs: 30,
+    sendImageFn: async () => ({ messageId: "retry-qr" }),
+    sendTextFn: async ({ onDispatchStart }) => {
+      if (mode === "pre-fail") {
+        const err = new Error("offline before dispatch");
+        err.statusCode = 503;
+        throw err;
+      }
+      onDispatchStart();
+      if (mode === "success") return { messageId: "retry-success" };
+      return new Promise((resolve) => {
+        setTimeout(() => resolve({ messageId: "late-success" }), 90);
+      });
+    },
+    logger: { log() {}, warn() {} },
+  });
+  try {
+    const addr = await bridge.listen();
+    const base = `http://127.0.0.1:${addr.port}`;
+    const headers = { "Content-Type": "application/json", "X-TTD-Bridge-Token": token };
+    await fetch(`${base}/send-qr`, {
+      method: "POST", headers,
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "retry-qr", paymentDetails: { ticketId: "Retry1", serviceLabel: "Special Entry Darshan" }, qrDataUrl: makeSamplePngDataUrl() }),
+    });
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers, body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "Retry1" }),
+    });
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers, body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "Stall1" }),
+    });
+    await fetch(`${base}/send-qr`, {
+      method: "POST", headers,
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "stall-qr", paymentDetails: { ticketId: "Stall1", serviceLabel: "Special Entry Darshan" }, qrDataUrl: makeSamplePngDataUrl() }),
+    });
+    const send = (ticketId) => fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers, body: JSON.stringify({ ticketId, status: "SUCCESS", dateStamp: "2026-12-14" }),
+    });
+    assert.equal((await send("Retry1")).status, 202);
+    await new Promise((r) => setTimeout(r, 40));
+    let snap = await (await fetch(`${base}/dashboard/data`, { headers })).json();
+    let job = snap.bookingStatus.jobs.find((j) => j.ticketId === "RETRY1");
+    assert.equal(job.state, "FAILED");
+    assert.equal(job.retryable, true);
+    assert.equal(job.dispatchStarted, false);
+
+    mode = "success";
+    assert.equal((await send("Retry1")).status, 202);
+    await new Promise((r) => setTimeout(r, 30));
+    snap = await (await fetch(`${base}/dashboard/data`, { headers })).json();
+    job = snap.bookingStatus.jobs.find((j) => j.ticketId === "RETRY1");
+    assert.equal(job.state, "SENT");
+    assert.equal(job.attempt, 2);
+
+    mode = "stall";
+    assert.equal((await send("Stall1")).status, 202);
+    await new Promise((r) => setTimeout(r, 55));
+    const blocked = await send("Stall1");
+    assert.equal(blocked.status, 409);
+    assert.equal((await blocked.json()).error, "stalled — check WhatsApp");
+    await new Promise((r) => setTimeout(r, 70));
+    snap = await (await fetch(`${base}/dashboard/data`, { headers })).json();
+    job = snap.bookingStatus.jobs.find((j) => j.ticketId === "STALL1");
+    assert.equal(job.state, "SENT");
+    assert.equal(job.messageId, "late-success");
+    assert.equal(job.stalled, false);
+  } finally {
+    await bridge.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("booking status history recovery, date fallback, and corrupt-file guards work safely", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-status-history-"));
+  const token = "status-history-token-123456";
+  const now = { value: new Date(2026, 11, 14, 23, 59, 40).getTime() };
+  const logger = createBookingCsvLogger({ baseDir: tmpDir, nowFn: () => now.value, logger: { log() {}, warn() {} } });
+  const sent = [];
+  const makeBridge = (auto = false) => createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    autoSendBookingStatus: auto,
+    nowFn: () => now.value,
+    qrHistoryDir: logger.logsDir,
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    logBookingFn: (entry) => logger.logBooking(entry),
+    getDashboardBookingsFn: (day) => logger.readBookings(day),
+    getSocketState: () => ({ connected: true }),
+    sendImageFn: async () => ({ messageId: "history-qr" }),
+    sendTextFn: async ({ onDispatchStart, dedupKey }) => {
+      onDispatchStart();
+      sent.push(dedupKey);
+      return { messageId: `history-${sent.length}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+  let bridge = makeBridge();
+  let bridgeB;
+  let bridgeC;
+  try {
+    let addr = await bridge.listen();
+    let base = `http://127.0.0.1:${addr.port}`;
+    const headers = { "Content-Type": "application/json", "X-TTD-Bridge-Token": token };
+    await fetch(`${base}/send-qr`, {
+      method: "POST", headers,
+      body: JSON.stringify({ whatsappNumber: "9876543210", contactPerson: "Buyer", dedupKey: "history-qr", paymentDetails: { ticketId: "Old1", serviceLabel: "Special Entry Darshan" }, qrDataUrl: makeSamplePngDataUrl() }),
+    });
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers, body: JSON.stringify({ status: "FAILED", service: "Special Entry Darshan", ticketId: "Old1" }),
+    });
+    await fetch(`${base}/send-qr`, {
+      method: "POST", headers,
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "history-qr-2", paymentDetails: { ticketId: "Old2", serviceLabel: "Special Entry Darshan" }, qrDataUrl: makeSamplePngDataUrl() }),
+    });
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers, body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "Old2" }),
+    });
+    fs.writeFileSync(path.join(logger.logsDir, "booking-status-2026-12-14.json"), JSON.stringify({
+      dateStamp: "2026-12-14",
+      jobs: [
+        { ticketId: "OLD1", outcome: "FAILED", state: "QUEUED", status: "QUEUED", dispatchStarted: false, retryable: false, attempt: 1, sourceDateStamp: "2026-12-14" },
+        { ticketId: "OLD2", outcome: "SUCCESS", state: "ACTIVE", status: "ACTIVE", dispatchStarted: true, retryable: false, attempt: 1, sourceDateStamp: "2026-12-14" },
+      ],
+    }), { mode: 0o600 });
+    await bridge.close();
+
+    bridgeB = makeBridge();
+    addr = await bridgeB.listen();
+    base = `http://127.0.0.1:${addr.port}`;
+    let snap = await (await fetch(`${base}/dashboard/data?date=2026-12-14`, { headers })).json();
+    const old1 = snap.bookingStatus.jobs.find((j) => j.ticketId === "OLD1");
+    const old2 = snap.bookingStatus.jobs.find((j) => j.ticketId === "OLD2");
+    assert.equal(old1.state, "FAILED");
+    assert.equal(old1.retryable, true);
+    assert.equal(old2.retryable, false);
+    assert.equal(old2.stalled, true);
+
+    const oldRetry = await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers, body: JSON.stringify({ ticketId: "old1", status: "FAILED", dateStamp: "2026-12-14" }),
+    });
+    assert.equal(oldRetry.status, 202);
+    const oldBlocked = await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers, body: JSON.stringify({ ticketId: "OLD2", status: "SUCCESS", dateStamp: "2026-12-14" }),
+    });
+    assert.equal(oldBlocked.status, 409);
+
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers, body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "Old1" }),
+    });
+    await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers, body: JSON.stringify({ ticketId: "old1", status: "SUCCESS", dateStamp: "2026-12-14" }),
+    });
+    await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers, body: JSON.stringify({ ticketId: "old1", status: "FAILED", dateStamp: "2026-12-14" }),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(sent.some((k) => k === "booking-status:OLD1:SUCCESS"));
+    assert.ok(sent.some((k) => k === "booking-status:OLD1:FAILED"));
+    const invalidDate = await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers, body: JSON.stringify({ ticketId: "old1", dateStamp: "2026-02-30" }),
+    });
+    assert.equal(invalidDate.status, 400);
+    now.value = new Date(2026, 11, 15, 0, 0, 20).getTime();
+    await bridgeB.close();
+
+    fs.writeFileSync(path.join(logger.logsDir, "booking-status-2026-12-15.json"), "{not valid json", { mode: 0o600 });
+    bridgeC = makeBridge(true);
+    addr = await bridgeC.listen();
+    base = `http://127.0.0.1:${addr.port}`;
+    await fetch(`${base}/send-qr`, {
+      method: "POST", headers,
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "corrupt-day-qr", paymentDetails: { ticketId: "Corrupt1", serviceLabel: "Special Entry Darshan" }, qrDataUrl: makeSamplePngDataUrl() }),
+    });
+    const corruptLog = await fetch(`${base}/log-booking`, {
+      method: "POST", headers, body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "Corrupt1" }),
+    });
+    assert.equal(corruptLog.status, 200, "corrupt status history must never affect CSV settlement");
+    const corruptManual = await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers, body: JSON.stringify({ ticketId: "Corrupt1", status: "SUCCESS", dateStamp: "2026-12-15" }),
+    });
+    assert.equal(corruptManual.status, 503);
+    snap = await (await fetch(`${base}/dashboard/data`, { headers })).json();
+    assert.deepEqual(snap.bookingStatus.jobs, [], "corrupt archived data returns an empty public collection");
+  } finally {
+    await bridge.close().catch(() => {});
+    if (bridgeB) await bridgeB.close().catch(() => {});
+    if (bridgeC) await bridgeC.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("booking status route guards, offline handling, and shared FIFO shutdown remain safe", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-status-routes-"));
+  const token = "status-routes-token-123456";
+  const now = { value: new Date(2026, 11, 14, 12, 0, 0).getTime() };
+  const logger = createBookingCsvLogger({ baseDir: tmpDir, nowFn: () => now.value, logger: { log() {}, warn() {} } });
+  const order = [];
+  let connected = true;
+  let releaseQr;
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    nowFn: () => now.value,
+    qrHistoryDir: logger.logsDir,
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    logBookingFn: (entry) => logger.logBooking(entry),
+    getDashboardBookingsFn: (day) => logger.readBookings(day),
+    getSocketState: () => ({ connected }),
+    sendImageFn: async ({ dedupKey }) => {
+      order.push(`qr:${dedupKey}`);
+      if (dedupKey === "route-qr") {
+        await new Promise((resolve) => { releaseQr = resolve; });
+      }
+      return { messageId: `wa-${dedupKey}` };
+    },
+    sendTextFn: async ({ dedupKey, onDispatchStart }) => {
+      onDispatchStart();
+      order.push(`status:${dedupKey}`);
+      return { messageId: `wa-${dedupKey}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+  try {
+    const addr = await bridge.listen();
+    const base = `http://127.0.0.1:${addr.port}`;
+    const bridgeHeaders = { "Content-Type": "application/json", "X-TTD-Bridge-Token": token };
+    const dashHtml = await (await fetch(`${base}/dashboard`)).text();
+    const dashToken = dashHtml.match(/"token":"([0-9a-f]{48})"/)[1];
+    const dashHeaders = { "Content-Type": "application/json", "X-TTD-Dashboard-Token": dashToken };
+    assert.equal((await fetch(`${base}/dashboard/status-control`, { method: "POST", body: "{}" })).status, 401);
+    assert.equal((await fetch(`${base}/dashboard/status-control`, {
+      method: "POST", headers: { ...dashHeaders, "Sec-Fetch-Site": "cross-site" }, body: JSON.stringify({ action: "enable" }),
+    })).status, 403);
+    assert.equal((await fetch(`${base}/dashboard/status-control`, { headers: dashHeaders })).status, 405);
+    assert.equal((await fetch(`${base}/dashboard/status-control`, {
+      method: "POST", headers: dashHeaders, body: JSON.stringify({ action: "invalid" }),
+    })).status, 400);
+    assert.equal((await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers: dashHeaders, body: JSON.stringify({}),
+    })).status, 400);
+
+    const qrReq = fetch(`${base}/send-qr`, {
+      method: "POST", headers: bridgeHeaders,
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "route-qr", paymentDetails: { ticketId: "Route1", serviceLabel: "Special Entry Darshan" }, qrDataUrl: makeSamplePngDataUrl() }),
+    });
+    for (let i = 0; i < 100 && !releaseQr; i += 1) await new Promise((r) => setTimeout(r, 2));
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers: bridgeHeaders, body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "Route1" }),
+    });
+    const statusReq = fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers: dashHeaders, body: JSON.stringify({ ticketId: "Route1", status: "SUCCESS", dateStamp: "2026-12-14" }),
+    });
+    releaseQr();
+    assert.equal((await qrReq).status, 200);
+    assert.equal((await statusReq).status, 202);
+    assert.deepEqual(order, ["qr:route-qr", "status:booking-status:ROUTE1:SUCCESS"]);
+
+    await fetch(`${base}/send-qr`, {
+      method: "POST", headers: bridgeHeaders,
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "offline-qr", paymentDetails: { ticketId: "Offline1", serviceLabel: "Special Entry Darshan" }, qrDataUrl: makeSamplePngDataUrl() }),
+    });
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers: bridgeHeaders, body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "Offline1" }),
+    });
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers: bridgeHeaders, body: JSON.stringify({ status: "FAILED", service: "Special Entry Darshan", ticketId: "Route1" }),
+    });
+    await fetch(`${base}/send-qr`, {
+      method: "POST", headers: bridgeHeaders,
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "paused-new-qr", paymentDetails: { ticketId: "Paused1", serviceLabel: "Special Entry Darshan" }, qrDataUrl: makeSamplePngDataUrl() }),
+    });
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers: bridgeHeaders, body: JSON.stringify({ status: "FAILED", service: "Special Entry Darshan", ticketId: "Paused1" }),
+    });
+    await fetch(`${base}/dashboard/queue-control`, {
+      method: "POST", headers: dashHeaders, body: JSON.stringify({ action: "pause" }),
+    });
+    const pausedReq = fetch(`${base}/send-qr`, {
+      method: "POST", headers: bridgeHeaders,
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "paused-qr", paymentDetails: { ticketId: "Route1", serviceLabel: "Special Entry Darshan" }, qrDataUrl: makeSamplePngDataUrl() }),
+    });
+    const pausedStatus = fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers: dashHeaders, body: JSON.stringify({ ticketId: "Paused1", status: "FAILED", dateStamp: "2026-12-14" }),
+    });
+    const drain = await bridge.beginShutdownDrain({ timeoutMs: 20 });
+    assert.equal(drain.drained, true);
+    assert.ok((await pausedReq).status >= 500);
+    assert.equal((await pausedStatus).status, 503);
+    assert.equal(order.length, 4, "paused shutdown must not dispatch queued QR or status jobs");
+
+    connected = false;
+    const offline = await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers: dashHeaders, body: JSON.stringify({ ticketId: "Offline1", status: "SUCCESS", dateStamp: "2026-12-14" }),
+    });
+    assert.equal(offline.status, 503);
+  } finally {
+    await bridge.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("booking status suppresses contradictory failures and resolves recipients across midnight", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-status-midnight-"));
+  const token = "status-midnight-token-123456";
+  const now = { value: new Date(2026, 11, 14, 23, 59, 50).getTime() };
+  const logger = createBookingCsvLogger({ baseDir: tmpDir, nowFn: () => now.value, logger: { log() {}, warn() {} } });
+  const sent = [];
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    autoSendBookingStatus: true,
+    nowFn: () => now.value,
+    qrHistoryDir: logger.logsDir,
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    logBookingFn: (entry) => logger.logBooking(entry),
+    getDashboardBookingsFn: (day) => logger.readBookings(day),
+    getSocketState: () => ({ connected: true }),
+    sendImageFn: async () => ({ messageId: "midnight-qr" }),
+    sendTextFn: async ({ onDispatchStart, text }) => {
+      onDispatchStart();
+      sent.push(text);
+      return { messageId: `midnight-${sent.length}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+  try {
+    const addr = await bridge.listen();
+    const base = `http://127.0.0.1:${addr.port}`;
+    const headers = { "Content-Type": "application/json", "X-TTD-Bridge-Token": token };
+    await fetch(`${base}/send-qr`, {
+      method: "POST", headers,
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "midnight-qr", paymentDetails: { ticketId: "TERM1", serviceLabel: "Special Entry Darshan" }, qrDataUrl: makeSamplePngDataUrl() }),
+    });
+    now.value = new Date(2026, 11, 15, 0, 0, 10).getTime();
+    const success = await fetch(`${base}/log-booking`, {
+      method: "POST", headers, body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "TERM1" }),
+    });
+    assert.equal(success.status, 200);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(sent.length, 1, "cross-midnight recipient must resolve from the previous day's live map");
+
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers, body: JSON.stringify({ status: "FAILED", service: "Special Entry Darshan", ticketId: "TERM1" }),
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(sent.length, 1, "stale FAILED after SUCCESS must not notify the customer");
+    const conflict = await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers, body: JSON.stringify({ ticketId: "TERM1", status: "FAILED", dateStamp: "2026-12-15" }),
+    });
+    assert.equal(conflict.status, 409);
+    const snap = await (await fetch(`${base}/dashboard/data`, { headers })).json();
+    assert.ok(snap.bookingStatus.recipients.includes("TERM1"));
+  } finally {
+    await bridge.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("booking status ACKs merge early and survive restart without downgrades", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-status-acks-"));
+  const token = "status-acks-token-123456";
+  const now = { value: new Date(2026, 11, 14, 12, 0, 0).getTime() };
+  const logger = createBookingCsvLogger({ baseDir: tmpDir, nowFn: () => now.value, logger: { log() {}, warn() {} } });
+  let nextMessageId = "st1";
+  let releaseSecond;
+  const makeBridge = () => createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    autoSendBookingStatus: true,
+    nowFn: () => now.value,
+    qrHistoryDir: logger.logsDir,
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    logBookingFn: (entry) => logger.logBooking(entry),
+    getDashboardBookingsFn: (day) => logger.readBookings(day),
+    getSocketState: () => ({ connected: true }),
+    sendImageFn: async () => ({ messageId: "ack-qr" }),
+    sendTextFn: async ({ onDispatchStart }) => {
+      onDispatchStart();
+      if (nextMessageId === "st2") {
+        return new Promise((resolve) => { releaseSecond = () => resolve({ messageId: "st2" }); });
+      }
+      return { messageId: nextMessageId };
+    },
+    logger: { log() {}, warn() {} },
+  });
+  let bridge = makeBridge();
+  let bridgeB;
+  try {
+    let addr = await bridge.listen();
+    let base = `http://127.0.0.1:${addr.port}`;
+    const headers = { "Content-Type": "application/json", "X-TTD-Bridge-Token": token };
+    await fetch(`${base}/send-qr`, {
+      method: "POST", headers,
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "ack-qr", paymentDetails: { ticketId: "Ack1", serviceLabel: "Special Entry Darshan" }, qrDataUrl: makeSamplePngDataUrl() }),
+    });
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers, body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "Ack1" }),
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    bridge.recordMessageDeliveryStatus({ messageId: "st1", statusCode: 4 });
+    bridge.recordMessageDeliveryStatus({ messageId: "st1", statusCode: 3 });
+    await bridge.close();
+
+    bridgeB = makeBridge();
+    addr = await bridgeB.listen();
+    base = `http://127.0.0.1:${addr.port}`;
+    let snap = await (await fetch(`${base}/dashboard/data`, { headers })).json();
+    assert.equal(snap.bookingStatus.jobs[0].deliveryAck, 4);
+    bridgeB.recordMessageDeliveryStatus({ messageId: "st1", statusCode: 3 });
+    snap = await (await fetch(`${base}/dashboard/data`, { headers })).json();
+    assert.equal(snap.bookingStatus.jobs[0].deliveryAck, 4);
+
+    nextMessageId = "st2";
+    await fetch(`${base}/send-qr`, {
+      method: "POST", headers,
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "ack-qr-2", paymentDetails: { ticketId: "Ack2", serviceLabel: "Special Entry Darshan" }, qrDataUrl: makeSamplePngDataUrl() }),
+    });
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers, body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "Ack2" }),
+    });
+    for (let i = 0; i < 100 && !releaseSecond; i += 1) await new Promise((r) => setTimeout(r, 2));
+    bridgeB.recordMessageDeliveryStatus({ messageId: "st2", statusCode: 4 });
+    releaseSecond();
+    await new Promise((r) => setTimeout(r, 25));
+    snap = await (await fetch(`${base}/dashboard/data`, { headers })).json();
+    assert.equal(snap.bookingStatus.jobs.find((j) => j.messageId === "st2").deliveryAck, 4);
+  } finally {
+    await bridge.close().catch(() => {});
+    if (bridgeB) await bridgeB.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("pre-dispatch stalls never send late and dispatch-marker persistence failures roll back", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-status-stall-"));
+  const token = "status-stall-token-123456";
+  const now = { value: new Date(2026, 11, 14, 12, 0, 0).getTime() };
+  const logger = createBookingCsvLogger({ baseDir: tmpDir, nowFn: () => now.value, logger: { log() {}, warn() {} } });
+  let mode = "pre-stall";
+  let release;
+  let sendCalls = 0;
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    nowFn: () => now.value,
+    qrHistoryDir: logger.logsDir,
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    logBookingFn: (entry) => logger.logBooking(entry),
+    getDashboardBookingsFn: (day) => logger.readBookings(day),
+    getSocketState: () => ({ connected: true }),
+    sendExecutionTimeoutMs: 30,
+    sendImageFn: async () => ({ messageId: "stall-qr" }),
+    sendTextFn: async ({ onDispatchStart }) => {
+      if (mode === "pre-stall") {
+        return new Promise((resolve) => {
+          release = () => {
+            onDispatchStart();
+            sendCalls += 1;
+            resolve({ messageId: "must-not-send" });
+          };
+        });
+      }
+      onDispatchStart();
+      sendCalls += 1;
+      return { messageId: "safe-retry" };
+    },
+    logger: { log() {}, warn() {} },
+  });
+  try {
+    const addr = await bridge.listen();
+    const base = `http://127.0.0.1:${addr.port}`;
+    const headers = { "Content-Type": "application/json", "X-TTD-Bridge-Token": token };
+    await fetch(`${base}/send-qr`, {
+      method: "POST", headers,
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "stall-qr", paymentDetails: { ticketId: "PreStall1", serviceLabel: "Special Entry Darshan" }, qrDataUrl: makeSamplePngDataUrl() }),
+    });
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers, body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "PreStall1" }),
+    });
+    await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers, body: JSON.stringify({ ticketId: "PreStall1", status: "SUCCESS", dateStamp: "2026-12-14" }),
+    });
+    await new Promise((r) => setTimeout(r, 55));
+    assert.throws(() => release(), (err) => err?.code === "ESENDSTALLED");
+    await new Promise((r) => setTimeout(r, 25));
+    let snap = await (await fetch(`${base}/dashboard/data`, { headers })).json();
+    assert.equal(sendCalls, 0, "a pre-dispatch timeout must not sendMessage late");
+    assert.equal(snap.bookingStatus.jobs[0].retryable, true);
+    assert.equal(snap.bookingStatus.jobs[0].dispatchStarted, false);
+    assert.equal(snap.bookingStatus.jobs[0].stalled, false);
+
+    mode = "success";
+    const retry = await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers, body: JSON.stringify({ ticketId: "PreStall1", status: "SUCCESS", dateStamp: "2026-12-14" }),
+    });
+    assert.equal(retry.status, 202);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(sendCalls, 1);
+  } finally {
+    await bridge.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("dispatch marker persistence failure restores a retryable pre-dispatch state", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-status-persist-"));
+  const token = "status-persist-token-123456";
+  const now = { value: new Date(2026, 11, 14, 12, 0, 0).getTime() };
+  const logger = createBookingCsvLogger({ baseDir: tmpDir, nowFn: () => now.value, logger: { log() {}, warn() {} } });
+  const originalRename = fs.renameSync;
+  let failMarkerWrite = false;
+  let armMarkerFailure = true;
+  let sendCalls = 0;
+  fs.renameSync = (...args) => {
+    if (failMarkerWrite) {
+      failMarkerWrite = false;
+      throw new Error("simulated marker persistence failure");
+    }
+    return originalRename(...args);
+  };
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    nowFn: () => now.value,
+    qrHistoryDir: logger.logsDir,
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    logBookingFn: (entry) => logger.logBooking(entry),
+    getDashboardBookingsFn: (day) => logger.readBookings(day),
+    getSocketState: () => ({ connected: true }),
+    sendImageFn: async () => ({ messageId: "persist-qr" }),
+    sendTextFn: async ({ onDispatchStart }) => {
+      if (armMarkerFailure) {
+        armMarkerFailure = false;
+        failMarkerWrite = true;
+      }
+      onDispatchStart();
+      sendCalls += 1;
+      return { messageId: "persist-success" };
+    },
+    logger: { log() {}, warn() {} },
+  });
+  try {
+    const addr = await bridge.listen();
+    const base = `http://127.0.0.1:${addr.port}`;
+    const headers = { "Content-Type": "application/json", "X-TTD-Bridge-Token": token };
+    await fetch(`${base}/send-qr`, {
+      method: "POST", headers,
+      body: JSON.stringify({ whatsappNumber: "9876543210", dedupKey: "persist-qr", paymentDetails: { ticketId: "Persist1", serviceLabel: "Special Entry Darshan" }, qrDataUrl: makeSamplePngDataUrl() }),
+    });
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers, body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "Persist1" }),
+    });
+    await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers, body: JSON.stringify({ ticketId: "Persist1", status: "SUCCESS", dateStamp: "2026-12-14" }),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(sendCalls, 0, "sendMessage must not run when dispatch marker persistence fails");
+    const snap = await (await fetch(`${base}/dashboard/data`, { headers })).json();
+    assert.equal(snap.bookingStatus.jobs[0].dispatchStarted, false);
+    assert.equal(snap.bookingStatus.jobs[0].retryable, true);
+    const retry = await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers, body: JSON.stringify({ ticketId: "Persist1", status: "SUCCESS", dateStamp: "2026-12-14" }),
+    });
+    assert.equal(retry.status, 202);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(sendCalls, 1);
+  } finally {
+    fs.renameSync = originalRename;
+    await bridge.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("cross-midnight same-outcome dedup suppresses duplicate auto and manual sends after 15m TTL", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-status-crossday-dedup-"));
+  const token = "status-crossday-token-123456";
+  const now = { value: new Date(2026, 11, 14, 23, 55, 0).getTime() };
+  const logger = createBookingCsvLogger({ baseDir: tmpDir, nowFn: () => now.value, logger: { log() {}, warn() {} } });
+  const sentTexts = [];
+  let allowSecondCsvInsert = false;
+  const makeBridge = () => createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    autoSendBookingStatus: true,
+    nowFn: () => now.value,
+    qrHistoryDir: logger.logsDir,
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    logBookingFn: (entry) => logger.logBooking(
+      allowSecondCsvInsert ? { ...entry, bookingRefNo: "IDJ_DAY2" } : entry,
+    ),
+    getDashboardBookingsFn: (day) => logger.readBookings(day),
+    getSocketState: () => ({ connected: true }),
+    sendImageFn: async () => ({ messageId: "crossday-qr" }),
+    sendTextFn: async ({ onDispatchStart, dedupKey }) => {
+      onDispatchStart();
+      sentTexts.push(dedupKey);
+      return { messageId: `crossday-${sentTexts.length}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+  let bridge = makeBridge();
+  let bridgeB;
+  try {
+    let addr = await bridge.listen();
+    let base = `http://127.0.0.1:${addr.port}`;
+    const headers = { "Content-Type": "application/json", "X-TTD-Bridge-Token": token };
+
+    await fetch(`${base}/send-qr`, {
+      method: "POST", headers,
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        dedupKey: "crossday-qr",
+        paymentDetails: { ticketId: "Cross1", serviceLabel: "Special Entry Darshan" },
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    await fetch(`${base}/log-booking`, {
+      method: "POST", headers,
+      body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "Cross1", bookingRefNo: "IDJ_DAY1" }),
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(sentTexts.length, 1);
+    await bridge.close();
+
+    // Advance past midnight and past QR's 15m dedup TTL.
+    now.value = new Date(2026, 11, 15, 0, 20, 0).getTime();
+    allowSecondCsvInsert = true;
+    bridgeB = makeBridge();
+    addr = await bridgeB.listen();
+    base = `http://127.0.0.1:${addr.port}`;
+
+    // Re-send QR today (new day) and log a fresh today CSV SUCCESS row for the same ticketId.
+    await fetch(`${base}/send-qr`, {
+      method: "POST", headers,
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        dedupKey: "crossday-qr-day2",
+        paymentDetails: { ticketId: "Cross1", serviceLabel: "Special Entry Darshan" },
+        qrDataUrl: makeSamplePngDataUrl(),
+      }),
+    });
+    const day2Log = await fetch(`${base}/log-booking`, {
+      method: "POST", headers,
+      body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "Cross1" }),
+    });
+    assert.equal(day2Log.status, 200);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(sentTexts.length, 1, "auto-send today must dedup against yesterday's SENT status");
+
+    const day2Manual = await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST", headers,
+      body: JSON.stringify({ ticketId: "Cross1", status: "SUCCESS", dateStamp: "2026-12-15" }),
+    });
+    const day2Body = await day2Manual.json();
+    assert.equal(day2Manual.status, 200);
+    assert.equal(day2Body.duplicate, true);
+    assert.equal(sentTexts.length, 1, "manual send today must dedup against yesterday's SENT status");
+  } finally {
+    await bridge.close().catch(() => {});
+    if (bridgeB) await bridgeB.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
