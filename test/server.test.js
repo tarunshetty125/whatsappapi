@@ -3072,7 +3072,7 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
   for (const id of allIds) {
     elementsById.set(id, makeEl("div"));
   }
-  const attrMatches = [...html.matchAll(/data-(qr-filter|qr-count|wa-filter|wa-count|csv-filter|csv-count|csv-notify|csv-notify-count|theme-current)="([^"]+)"/g)];
+  const attrMatches = [...html.matchAll(/data-(qr-filter|qr-count|wa-filter|wa-count|csv-filter|csv-count|csv-notify|csv-notify-count|theme-current|qr-sort|csv-sort|view-mode)="([^"]+)"/g)];
   for (const m of attrMatches) {
     const el = makeEl("button");
     el.setAttribute(`data-${m[1]}`, m[2]);
@@ -3622,6 +3622,56 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     assert.equal(crossDayRows.length, 2, "cross-day search hit must pin row and keep timeline expanded after date switch");
     assert.equal(crossDayRows[0].classList.contains("row-linked"), true);
     assert.equal(crossDayRows[1].classList.contains("timeline-row"), true);
+
+    // 7. AdminCN shell controls: sidebar collapse, view-mode tabs, KPI progress strip, filter collapse, tall height, reset-all pill, sort & ? shortcuts
+    assert.equal(elementsById.get("sbWaTitle").textContent.includes("Connected"), true);
+    assert.equal(elementsById.get("kpiQueueBar").style.width, "5%");
+    elementsById.get("sidebarToggleBtn").click();
+    assert.equal(docEl.getAttribute("data-sidebar"), "collapsed");
+    assert.equal(storageMap.get("ttd_dash_sidebar"), "collapsed");
+    elementsById.get("sidebarToggleBtn").click();
+    assert.equal(docEl.getAttribute("data-sidebar"), "expanded");
+
+    elementsById.get("navQueueBtn").click();
+    assert.equal(elementsById.get("qrSection").hidden, false);
+    assert.equal(elementsById.get("csvSection").hidden, true);
+    assert.equal(elementsById.get("breadcrumbView").textContent, "QR Dispatch Queue");
+    elementsById.get("navCsvBtn").click();
+    assert.equal(elementsById.get("qrSection").hidden, true);
+    assert.equal(elementsById.get("csvSection").hidden, false);
+    assert.equal(elementsById.get("breadcrumbView").textContent, "Daily Bookings CSV");
+    elementsById.get("navOverviewBtn").click();
+    assert.equal(elementsById.get("qrSection").hidden, false);
+    assert.equal(elementsById.get("csvSection").hidden, false);
+
+    elementsById.get("qrFilterToggleBtn").click();
+    assert.equal(elementsById.get("qrFilterBar").hidden, true);
+    elementsById.get("qrExpandBtn").click();
+    assert.equal(elementsById.get("qrTableWrap").classList.contains("is-tall"), true);
+
+    assert.equal(elementsById.get("resetAllFiltersBtn").hidden, false);
+    elementsById.get("resetAllFiltersBtn").click();
+    assert.equal(elementsById.get("resetAllFiltersBtn").hidden, true);
+    assert.equal(elementsById.get("resetAllFiltersBtn").textContent, "reset filters");
+    assert.equal(html.includes("[hidden] { display:none !important; }"), true);
+    assert.equal(elementsById.get("toastHost").children.length > 0, true);
+
+    for (const fn of docListeners.get("keydown") || []) {
+      fn({ key: "?", metaKey: false, ctrlKey: false, altKey: false, preventDefault() {} });
+    }
+    assert.equal(elementsById.get("shortcutsModal").hidden, false);
+    for (const fn of docListeners.get("keydown") || []) {
+      fn({ key: "Escape", metaKey: false, ctrlKey: false, altKey: false });
+    }
+    assert.equal(elementsById.get("shortcutsModal").hidden, true);
+
+    // Column sort cycling updates data-sort-dir cleanly
+    const qrAmountTh = mockDoc.querySelector('[data-qr-sort="amount"]');
+    assert.ok(qrAmountTh);
+    qrAmountTh.click();
+    assert.equal(qrAmountTh.getAttribute("data-sort-dir"), "desc");
+    qrAmountTh.click();
+    assert.equal(qrAmountTh.getAttribute("data-sort-dir"), "asc");
   } finally {
     for (const id of createdIntervals) clearInterval(id);
     for (const id of createdTimeouts) clearTimeout(id);
@@ -4988,6 +5038,15 @@ test("direct Chrome navigation to root/localhost/favicon works without bridge to
     const rootHtml = await followedRoot.text();
     assert.ok(rootHtml.includes("TTD WhatsApp &amp; Booking Monitor"));
     assert.equal(rootHtml.includes(token), false, "dashboard HTML must never leak bridge token");
+    const autoHtml = renderDashboardHtml({
+      dashboardToken: "auto-on-token-0123456789abcdef0123456789",
+      initialDateStamp: "2026-12-14",
+      host: "127.0.0.1",
+      port: 3847,
+      initialAutoSend: true,
+    });
+    assert.ok(autoHtml.includes("status auto: on"));
+    assert.ok(autoHtml.includes("notify: auto ON"));
     const dashToken = rootHtml.match(/"token":"([0-9a-f]{48})"/)[1];
 
     const headRoot = await fetch(`${base}/`, { method: "HEAD", redirect: "manual" });

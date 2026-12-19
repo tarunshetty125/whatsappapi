@@ -538,7 +538,7 @@ async function main() {
     waitForConnectionFn: () => waitForConnectedSocket(RECONNECT_GRACE_MS),
     sendImageFn: sendQrImage,
     sendTextFn: sendStatusMessage,
-    autoSendBookingStatus: process.env.TTD_BRIDGE_AUTO_STATUS_SEND === "1",
+    autoSendBookingStatus: process.env.TTD_BRIDGE_AUTO_STATUS_SEND !== "0",
     resolveJidFn: resolveRecipientJid,
     sentDedupFilePath: SENT_DEDUP_FILE,
     qrHistoryDir: bookingLogger.logsDir,
