@@ -1721,17 +1721,17 @@ test("standalone local SQL dashboard auto-authenticates loopback session, stream
       "dashboard UI must rely on auto-refresh only without manual Run/Refresh buttons"
     );
     assert.ok(
-      html.includes('html[data-theme="console"]') &&
+      !html.includes('html[data-theme="console"]') &&
       html.includes('html[data-theme="dark"]') &&
       html.includes('html[data-theme="white"]'),
-      "dashboard UI must define Console, Dark, and White themes"
+      "dashboard UI must define Dark and White themes without Console"
     );
     assert.ok(
       html.includes('id="themeToggleBtn"') &&
-      html.includes('data-theme-current="console"') &&
-      html.includes("THEME_ORDER = ['console', 'dark', 'white']") &&
+      html.includes('data-theme-current="dark"') &&
+      html.includes("THEME_ORDER = ['dark', 'white']") &&
       !html.includes("data-theme-choice="),
-      "dashboard UI must render a single Console/Dark/White theme toggle button"
+      "dashboard UI must render a single Dark/White theme toggle button"
     );
     const dashTokenMatch = html.match(/"token":"([0-9a-f]{48})"/);
     assert.ok(dashTokenMatch, "dashboard HTML must inject ephemeral read-only session token");
@@ -3085,6 +3085,7 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
   const statusJobsMock = [];
   const statusRequests = [];
   const createdIntervals = [];
+  const intervalCallbacks = [];
   const createdTimeouts = [];
   const createdBlobs = [];
   const createdNotifications = [];
@@ -3351,6 +3352,7 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
       const id = setInterval(fn, ms);
       id.unref?.();
       createdIntervals.push(id);
+      intervalCallbacks.push({ fn, ms });
       return id;
     },
     clearInterval,
@@ -3404,9 +3406,9 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
       html.indexOf('id="themeToggleBtn"') < html.indexOf('class="hd-bar"'),
       "single theme toggle button must live in the top-right header row"
     );
-    assert.equal(docEl.getAttribute("data-theme"), "console");
-    assert.equal(elementsById.get("themeToggleLabel").textContent, "theme: console");
-    assert.equal(elementsById.get("themeToggleBtn").getAttribute("data-theme-current"), "console");
+    assert.equal(docEl.getAttribute("data-theme"), "dark");
+    assert.equal(elementsById.get("themeToggleLabel").textContent, "theme: dark");
+    assert.equal(elementsById.get("themeToggleBtn").getAttribute("data-theme-current"), "dark");
     assert.equal(elementsById.get("csvAutoModeTag").textContent, "notify: manual");
     const initialCsvRows = elementsById.get("csvTableBody").children;
     assert.equal(initialCsvRows[0].children.length, 11, "CSV table must include wa_notify as column 11");
@@ -3477,7 +3479,22 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     assert.equal(elementsById.get("qrTableBody").children.length, 3);
 
     // 5. Telemetry chip, 5-stage Funnel + Seva revenue track, Multi-day SVG chart
+    assert.equal(elementsById.get("telemetryChip").textContent.includes("up 2m"), true);
     assert.equal(elementsById.get("telemetryChip").textContent.includes("media:warm"), true);
+    assert.equal(elementsById.get("telemetryChip").textContent.includes("recon:1"), true);
+
+    // 1-second ticker must advance uptime & expire media:warm -> media:cold without refresh or new SSE snapshot
+    const tickerEntry = intervalCallbacks.find((entry) => entry.ms === 1000);
+    assert.ok(tickerEntry, "expected 1000ms ticker interval");
+    const realDateNow = Date.now;
+    try {
+      Date.now = () => baseNow + 15 * 60_000;
+      tickerEntry.fn();
+    } finally {
+      Date.now = realDateNow;
+    }
+    assert.equal(elementsById.get("telemetryChip").textContent.includes("up 17m"), true);
+    assert.equal(elementsById.get("telemetryChip").textContent.includes("media:cold"), true);
     assert.equal(elementsById.get("telemetryChip").textContent.includes("recon:1"), true);
 
     elementsById.get("sevaToggleBtn").click();
@@ -3521,40 +3538,35 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     elementsById.get("densityToggleBtn").click();
     assert.equal(docEl.getAttribute("data-density"), "compact");
 
-    // Single top-right theme toggle cycles Console -> Dark -> White -> Console cleanly
+    // Single top-right theme toggle cycles Dark -> White -> Dark cleanly
     const themeToggleBtn = elementsById.get("themeToggleBtn");
     const themeToggleLabel = elementsById.get("themeToggleLabel");
-    themeToggleBtn.click();
-    assert.equal(docEl.getAttribute("data-theme"), "dark");
-    assert.equal(themeToggleLabel.textContent, "theme: dark");
-    assert.equal(themeToggleBtn.getAttribute("data-theme-current"), "dark");
-    assert.equal(storageMap.get("ttd_dash_theme"), "dark");
     themeToggleBtn.click();
     assert.equal(docEl.getAttribute("data-theme"), "white");
     assert.equal(themeToggleLabel.textContent, "theme: white");
     assert.equal(themeToggleBtn.getAttribute("data-theme-current"), "white");
     assert.equal(storageMap.get("ttd_dash_theme"), "white");
     themeToggleBtn.click();
-    assert.equal(docEl.getAttribute("data-theme"), "console");
-    assert.equal(themeToggleLabel.textContent, "theme: console");
-    assert.equal(themeToggleBtn.getAttribute("data-theme-current"), "console");
-    assert.equal(storageMap.get("ttd_dash_theme"), "console");
-    for (const fn of docListeners.get("keydown") || []) {
-      fn({ key: "t", metaKey: false, ctrlKey: false, altKey: false });
-    }
     assert.equal(docEl.getAttribute("data-theme"), "dark");
-    mockDoc.activeElement = { tagName: "INPUT" };
-    for (const fn of docListeners.get("keydown") || []) {
-      fn({ key: "t", metaKey: false, ctrlKey: false, altKey: false });
-    }
-    assert.equal(docEl.getAttribute("data-theme"), "dark", "typing t inside an input must not cycle theme");
-    mockDoc.activeElement = null;
+    assert.equal(themeToggleLabel.textContent, "theme: dark");
+    assert.equal(themeToggleBtn.getAttribute("data-theme-current"), "dark");
+    assert.equal(storageMap.get("ttd_dash_theme"), "dark");
     for (const fn of docListeners.get("keydown") || []) {
       fn({ key: "t", metaKey: false, ctrlKey: false, altKey: false });
     }
     assert.equal(docEl.getAttribute("data-theme"), "white");
+    mockDoc.activeElement = { tagName: "INPUT" };
+    for (const fn of docListeners.get("keydown") || []) {
+      fn({ key: "t", metaKey: false, ctrlKey: false, altKey: false });
+    }
+    assert.equal(docEl.getAttribute("data-theme"), "white", "typing t inside an input must not cycle theme");
+    mockDoc.activeElement = null;
+    for (const fn of docListeners.get("keydown") || []) {
+      fn({ key: "t", metaKey: false, ctrlKey: false, altKey: false });
+    }
+    assert.equal(docEl.getAttribute("data-theme"), "dark");
     themeToggleBtn.click();
-    assert.equal(docEl.getAttribute("data-theme"), "console");
+    assert.equal(docEl.getAttribute("data-theme"), "white");
 
     elementsById.get("exportReconciledBtn").click();
     assert.equal(createdBlobs.length, 1);
@@ -3653,6 +3665,13 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     elementsById.get("resetAllFiltersBtn").click();
     assert.equal(elementsById.get("resetAllFiltersBtn").hidden, true);
     assert.equal(elementsById.get("resetAllFiltersBtn").textContent, "reset filters");
+    assert.equal(html.includes('class="bg-glow"'), true);
+    assert.equal(html.includes('id="bgGridCanvas"'), false);
+    assert.equal(html.includes("background-size:32px 32px"), true);
+    assert.equal(html.includes("rgba(139,92,246,0.24)"), true);
+    assert.equal(html.includes("rgba(56,189,248,0.14)"), true);
+    assert.equal(html.includes('html[data-theme="dark"] .bg-glow'), true);
+    assert.equal(html.includes("rgba(255,255,255,0.16)"), true);
     assert.equal(html.includes("[hidden] { display:none !important; }"), true);
     assert.equal(elementsById.get("toastHost").children.length > 0, true);
 
