@@ -5201,3 +5201,146 @@ test("direct Chrome navigation to root/localhost/favicon works without bridge to
     await bridge.close().catch(() => {});
   }
 });
+
+test("QR batch label prepends plain white name strip above untouched QR pixels, preserves UPI scan, and handles errors safely", () => {
+  const { PNG } = require("pngjs");
+  const jsQR = require("jsqr");
+  const { stampQrBatchBanner, createRecipientBatchSequencer } = require("../lib/qr-batch-banner");
+
+  const payUrl = "upi://pay?pa=ttd@jio&pn=TTD&tr=TTDREF90811&am=1000.00&cu=INR";
+  const srcPngBuf = makeQrPngBuffer(payUrl, { scale: 6, margin: 4 });
+  const srcPng = PNG.sync.read(srcPngBuf);
+
+  const shortRes = stampQrBatchBanner(srcPngBuf, {
+    batchNumber: 1,
+    pilgrimNames: ["Ravi Kumar", "Sita Devi"],
+    contactPerson: "Tarun Shetty",
+  });
+  assert.equal(shortRes.stamped, true);
+  assert.ok(shortRes.bannerHeight > 30);
+
+  const shortOut = PNG.sync.read(shortRes.pngBuffer);
+  assert.equal(shortOut.width, srcPng.width);
+  assert.equal(shortOut.height, srcPng.height + shortRes.bannerHeight);
+  // Original QR region must be 100% byte-for-byte identical.
+  assert.equal(
+    shortOut.data.subarray(shortRes.bannerHeight * shortOut.width * 4).compare(srcPng.data),
+    0,
+  );
+  // Top strip background is plain white (255,255,255,255).
+  assert.deepEqual(Array.from(shortOut.data.subarray(0, 4)), [255, 255, 255, 255]);
+  // Decoded UPI payload stays identical.
+  const decoded = jsQR(new Uint8ClampedArray(shortOut.data), shortOut.width, shortOut.height)?.data;
+  assert.equal(decoded, payUrl);
+
+  // Long two-pilgrim names wrap cleanly without modifying QR pixels.
+  const longRes = stampQrBatchBanner(srcPngBuf, {
+    batchNumber: 7,
+    pilgrimNames: ["Venkata Subramanian", "Padmavathi Devi"],
+  });
+  assert.equal(longRes.stamped, true);
+  const longOut = PNG.sync.read(longRes.pngBuffer);
+  assert.equal(
+    longOut.data.subarray(longRes.bannerHeight * longOut.width * 4).compare(srcPng.data),
+    0,
+  );
+
+  // Corrupt input falls back safely to original buffer.
+  const badBuf = Buffer.from("not-a-png-buffer-at-all-1234567890");
+  const badRes = stampQrBatchBanner(badBuf, { batchNumber: 1, pilgrimNames: "Ravi" });
+  assert.equal(badRes.stamped, false);
+  assert.equal(badRes.pngBuffer, badBuf);
+
+  // Per-recipient sequencer increments sequentially and resets after TTL idle.
+  let now = 1_000_000;
+  const seq = createRecipientBatchSequencer({ resetAfterMs: 60_000, nowFn: () => now });
+  assert.equal(seq.next("919999999999"), 1);
+  assert.equal(seq.next("919999999999"), 2);
+  assert.equal(seq.next("918888888888"), 1);
+  now += 61_000;
+  assert.equal(seq.next("919999999999"), 1);
+});
+
+test("bridge numbers queued QRs sequentially per recipient without burning numbers on duplicate clicks", async () => {
+  const { PNG } = require("pngjs");
+  const masterToken = "b".repeat(48);
+  const sent = [];
+  const payUrl = "upi://pay?pa=ttd@jio&pn=TTD&tr=TTDREF90812&am=1000.00&cu=INR";
+  const qrPngBuf = makeQrPngBuffer(payUrl, { scale: 6, margin: 4 });
+  const qrDataUrl = `data:image/png;base64,${qrPngBuf.toString("base64")}`;
+
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: masterToken,
+    minSendIntervalMs: 10,
+    enableQrBatchBanner: true,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••4406" }),
+    sendImageFn: async (args) => {
+      sent.push({
+        number: args.whatsappNumber,
+        batchNumber: args.batchNumber,
+        caption: args.caption,
+        size: args.pngBuffer.length,
+        height: PNG.sync.read(args.pngBuffer).height,
+      });
+      return { messageId: `wamid.batch.${args.dedupKey}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+
+  try {
+    const addr = await bridge.listen();
+    const url = `http://127.0.0.1:${addr.port}`;
+    const post = (body) => fetch(`${url}/send-qr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TTD-Bridge-Token": masterToken },
+      body: JSON.stringify(body),
+    }).then((r) => r.json());
+
+    await post({
+      whatsappNumber: "9876543210",
+      contactPerson: "Buyer A",
+      amountText: "₹1,000.00",
+      dedupKey: "batch-k1",
+      paymentDetails: { pilgrimNames: "Ravi Kumar, Sita Devi" },
+      qrDataUrl,
+    });
+    // Duplicate dedupKey must NOT burn #2.
+    await post({
+      whatsappNumber: "9876543210",
+      contactPerson: "Buyer A",
+      amountText: "₹1,000.00",
+      dedupKey: "batch-k1",
+      paymentDetails: { pilgrimNames: "Ravi Kumar, Sita Devi" },
+      qrDataUrl,
+    });
+    await post({
+      whatsappNumber: "9876543210",
+      contactPerson: "Buyer A",
+      amountText: "₹1,000.00",
+      dedupKey: "batch-k2",
+      paymentDetails: { pilgrimNames: "Arjun Rao, Lakshmi Priya" },
+      qrDataUrl,
+    });
+    await post({
+      whatsappNumber: "9111223344",
+      contactPerson: "Buyer B",
+      amountText: "₹1,000.00",
+      dedupKey: "batch-b1",
+      paymentDetails: { pilgrimNames: "Kiran Babu, Ananya Reddy" },
+      qrDataUrl,
+    });
+
+    assert.equal(sent.length, 3);
+    assert.equal(sent[0].batchNumber, 1);
+    assert.equal(sent[1].batchNumber, 2);
+    assert.equal(sent[2].batchNumber, 1);
+    assert.ok(sent[0].caption.includes("QR Batch:* #1"));
+    assert.ok(sent[0].caption.includes(payUrl));
+    assert.ok(sent[1].caption.includes("QR Batch:* #2"));
+    assert.ok(sent[0].height > PNG.sync.read(qrPngBuf).height);
+  } finally {
+    await bridge.close().catch(() => {});
+  }
+});
