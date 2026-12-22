@@ -2271,6 +2271,11 @@ test("parseSevaMetadata and parsePaymentTimerSeconds extract short codes, temple
     sevaTitle: "Special Entry Darshan (Sri PAT)",
     templeLabel: "",
   });
+  assert.deepEqual(parseSevaMetadata("Float Festival (Srivari Temple)"), {
+    serviceCode: "ARJITHA",
+    sevaTitle: "Float Festival",
+    templeLabel: "Srivari Temple",
+  });
 
   assert.equal(parsePaymentTimerSeconds("Approve payment within 06:12"), 372);
   assert.equal(parsePaymentTimerSeconds("00:00 mins"), 0);
