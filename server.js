@@ -49,6 +49,7 @@ const RECONNECT_GRACE_MS = readIntEnv("TTD_BRIDGE_RECONNECT_GRACE_MS", 2000, 0, 
 const MAX_QUEUE_DEPTH = readIntEnv("TTD_BRIDGE_MAX_QUEUE_DEPTH", 20, 1, 200);
 const QR_BATCH_BANNER_ENABLED = process.env.TTD_BRIDGE_QR_BATCH_LABEL !== "0";
 const QR_BATCH_RESET_MS = readIntEnv("TTD_BRIDGE_BATCH_RESET_MS", 30 * 60 * 1000, 60 * 1000, 24 * 60 * 60 * 1000);
+const AUTO_STATUS_SUCCESS_DELAY_MS = readIntEnv("TTD_BRIDGE_AUTO_SUCCESS_DELAY_MS", 30000, 0, 10 * 60 * 1000);
 const MEDIA_UPLOAD_TIMEOUT_MS = Math.min(SEND_TIMEOUT_MS, 6000);
 
 let baileysModule = null;
@@ -543,6 +544,7 @@ async function main() {
     sendImageFn: sendQrImage,
     sendTextFn: sendStatusMessage,
     autoSendBookingStatus: process.env.TTD_BRIDGE_AUTO_STATUS_SEND !== "0",
+    autoStatusSuccessDelayMs: AUTO_STATUS_SUCCESS_DELAY_MS,
     resolveJidFn: resolveRecipientJid,
     sentDedupFilePath: SENT_DEDUP_FILE,
     qrHistoryDir: bookingLogger.logsDir,
@@ -557,7 +559,7 @@ async function main() {
   console.log(`Local SQL Dashboard:   http://${HOST}:${PORT}/dashboard`);
   console.log("Bridge token loaded from local secure configuration.");
   console.log(
-    `Queue pacing: ${MIN_SEND_INTERVAL_MS}ms (+0..${SEND_JITTER_MS}ms jitter) | Send timeout: ${SEND_TIMEOUT_MS}ms | JID cache TTL: ${Math.round(JID_CACHE_TTL_MS / 3600000)}h | QR batch label: ${QR_BATCH_BANNER_ENABLED ? `on (reset ${Math.round(QR_BATCH_RESET_MS / 60000)}m)` : "off"}`,
+    `Queue pacing: ${MIN_SEND_INTERVAL_MS}ms (+0..${SEND_JITTER_MS}ms jitter) | Send timeout: ${SEND_TIMEOUT_MS}ms | JID cache TTL: ${Math.round(JID_CACHE_TTL_MS / 3600000)}h | QR batch label: ${QR_BATCH_BANNER_ENABLED ? `on (reset ${Math.round(QR_BATCH_RESET_MS / 60000)}m)` : "off"} | Auto-confirmed delay: ${Math.round(AUTO_STATUS_SUCCESS_DELAY_MS / 1000)}s`,
   );
   console.log("Shared booking CSV log: logs/bookings-YYYY-MM-DD.csv");
   console.log("The paired extension config is synced locally when available.");

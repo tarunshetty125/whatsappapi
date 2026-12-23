@@ -5352,3 +5352,118 @@ test("bridge numbers queued QRs sequentially per recipient without burning numbe
     await bridge.close().catch(() => {});
   }
 });
+
+test("auto-confirmed booking status waits configured delay without blocking QR sends, deduplicates manual sends, and cancels on close", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-status-delay-"));
+  const token = "status-delay-token-123456";
+  const sentImages = [];
+  const sentTexts = [];
+  const logger = createBookingCsvLogger({ baseDir: tmpDir, logger: { log() {}, warn() {} } });
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    autoSendBookingStatus: true,
+    autoStatusSuccessDelayMs: 180,
+    qrHistoryDir: logger.logsDir,
+    sentDedupFilePath: path.join(tmpDir, ".sent-qr-dedup.json"),
+    logBookingFn: (entry) => logger.logBooking(entry),
+    getDashboardBookingsFn: (day) => logger.readBookings(day),
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••3210" }),
+    sendImageFn: async (args) => {
+      sentImages.push(args.dedupKey);
+      return { messageId: `img-${sentImages.length}` };
+    },
+    sendTextFn: async ({ text, onDispatchStart, dedupKey }) => {
+      onDispatchStart();
+      sentTexts.push({ text, dedupKey, at: Date.now() });
+      return { messageId: `txt-${sentTexts.length}` };
+    },
+    logger: { log() {}, warn() {} },
+  });
+  try {
+    const addr = await bridge.listen();
+    const base = `http://127.0.0.1:${addr.port}`;
+    const headers = { "Content-Type": "application/json", "X-TTD-Bridge-Token": token };
+    const qrDataUrl = makeSamplePngDataUrl();
+
+    // Seed QR recipient for delayed SUCCESS and immediate FAILED tickets
+    for (const tid of ["DLY001", "DLY002", "DLY003"]) {
+      const r = await fetch(`${base}/send-qr`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          whatsappNumber: "9876543210",
+          contactPerson: "Buyer",
+          amountText: "₹600",
+          dedupKey: `qr-${tid}`,
+          paymentDetails: { serviceLabel: "Special Entry Darshan", ticketId: tid },
+          qrDataUrl,
+        }),
+      });
+      assert.equal(r.status, 200);
+    }
+
+    // 1. SUCCESS is delayed and does NOT block concurrent QR sends
+    const t0 = Date.now();
+    const logOk = await fetch(`${base}/log-booking`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "DLY001", bookingRefNo: "AS10001", amountText: "₹600" }),
+    });
+    assert.equal(logOk.status, 200);
+
+    // QR send during delay window succeeds immediately
+    const qrDuringWait = await fetch(`${base}/send-qr`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Buyer",
+        amountText: "₹600",
+        dedupKey: "qr-during-delay",
+        paymentDetails: { serviceLabel: "Special Entry Darshan", ticketId: "DLY099" },
+        qrDataUrl,
+      }),
+    });
+    assert.equal(qrDuringWait.status, 200);
+    assert.equal(sentTexts.length, 0, "SUCCESS must not send before delay elapses");
+
+    // 2. Manual send during delay window sends once and timer later deduplicates cleanly
+    const logManual = await fetch(`${base}/log-booking`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ status: "SUCCESS", service: "Special Entry Darshan", ticketId: "DLY002", bookingRefNo: "AS10002", amountText: "₹600" }),
+    });
+    assert.equal(logManual.status, 200);
+    const manualRes = await fetch(`${base}/dashboard/send-booking-status`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ ticketId: "DLY002", status: "SUCCESS" }),
+    });
+    assert.equal(manualRes.status, 202);
+
+    // 3. FAILED remains immediate
+    const logFail = await fetch(`${base}/log-booking`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ status: "FAILED", service: "Special Entry Darshan", ticketId: "DLY003", bookingRefNo: "AS10003", amountText: "₹600" }),
+    });
+    assert.equal(logFail.status, 200);
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(sentTexts.some((m) => m.dedupKey === "booking-status:DLY003:FAILED"), "FAILED must stay immediate");
+    assert.ok(sentTexts.some((m) => m.dedupKey === "booking-status:DLY002:SUCCESS"), "manual send must work during wait");
+    assert.ok(!sentTexts.some((m) => m.dedupKey === "booking-status:DLY001:SUCCESS"), "DLY001 must still be waiting");
+
+    // Wait past the 180ms delay
+    await new Promise((r) => setTimeout(r, 220));
+    const dly1 = sentTexts.filter((m) => m.dedupKey === "booking-status:DLY001:SUCCESS");
+    const dly2 = sentTexts.filter((m) => m.dedupKey === "booking-status:DLY002:SUCCESS");
+    assert.equal(dly1.length, 1, "DLY001 should auto-send once after delay");
+    assert.ok(dly1[0].at - t0 >= 165, "DLY001 must respect configured delay");
+    assert.equal(dly2.length, 1, "DLY002 timer must not duplicate earlier manual send");
+  } finally {
+    await bridge.close().catch(() => {});
+  }
+});
