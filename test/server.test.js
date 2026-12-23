@@ -246,10 +246,13 @@ test("bridge rejects unauthenticated requests, rejects invalid PNGs, deduplicate
     assert.ok(sentCalls[0].caption.includes("🧾 *TTD PAYMENT RECEIPT*"));
     assert.ok(sentCalls[0].caption.includes("_Tirumala Tirupati Devasthanams_"));
     assert.ok(sentCalls[0].caption.includes("🎫 *Ticket:* `#5677381`"));
-    assert.ok(sentCalls[0].caption.includes("📅 *Slot:* 15 Dec 2026 • 09:00 AM"));
+    assert.ok(!sentCalls[0].caption.includes("*Slot:*"));
+    assert.ok(!sentCalls[0].caption.includes("*Date:*"));
     assert.ok(sentCalls[0].caption.includes("👤 *Customer:* Tarun Shetty"));
     assert.ok(sentCalls[0].caption.includes("🛕 *Service:* Special Entry Darshan (×2)"));
-    assert.ok(sentCalls[0].caption.includes("👥 *Pilgrims (2):* Ravi Kumar, Sita Devi"));
+    assert.ok(!sentCalls[0].caption.includes("*Pilgrims"));
+    assert.ok(!sentCalls[0].caption.includes("*Add-ons:*"));
+    assert.ok(!sentCalls[0].caption.includes("*QR Batch:*"));
     assert.ok(sentCalls[0].caption.includes("💰 *TOTAL: ₹250.00*"));
     assert.ok(sentCalls[0].caption.includes("⏳ *Pay within: 06:27 mins*"));
     assert.ok(!sentCalls[0].caption.includes("08:57"), "WhatsApp caption timer must subtract 2.5 mins buffer");
@@ -5341,9 +5344,9 @@ test("bridge numbers queued QRs sequentially per recipient without burning numbe
     assert.equal(sent[0].batchNumber, 1);
     assert.equal(sent[1].batchNumber, 2);
     assert.equal(sent[2].batchNumber, 1);
-    assert.ok(sent[0].caption.includes("QR Batch:* #1"));
+    assert.ok(!sent[0].caption.includes("QR Batch:*"));
     assert.ok(sent[0].caption.includes(payUrl));
-    assert.ok(sent[1].caption.includes("QR Batch:* #2"));
+    assert.ok(!sent[1].caption.includes("QR Batch:*"));
     assert.ok(sent[0].height > PNG.sync.read(qrPngBuf).height);
   } finally {
     await bridge.close().catch(() => {});
