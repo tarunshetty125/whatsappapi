@@ -17,6 +17,7 @@ const {
   syncExtensionBridgeConfig,
   verifyBridgeToken,
   isAllowedOriginHeader,
+  MAX_SSE_CLIENTS,
   decodePngDataUrl,
   createBridgeServer,
   createMemoryCacheStore,
@@ -5464,6 +5465,127 @@ test("auto-confirmed booking status waits configured delay without blocking QR s
     assert.ok(dly1[0].at - t0 >= 165, "DLY001 must respect configured delay");
     assert.equal(dly2.length, 1, "DLY002 timer must not duplicate earlier manual send");
   } finally {
+    await bridge.close().catch(() => {});
+  }
+});
+
+test("H1: isAllowedOriginHeader rejects malformed chrome-extension:// origins with 403", async () => {
+  assert.equal(isAllowedOriginHeader("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), true);
+  assert.equal(isAllowedOriginHeader("chrome-extension://x"), false);
+  assert.equal(isAllowedOriginHeader("chrome-extension://not-a-valid-id"), false);
+  assert.equal(isAllowedOriginHeader("chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), false);
+
+  const token = "o".repeat(48);
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••1234" }),
+    sendImageFn: async () => ({ messageId: "m-origin" }),
+  });
+  const addr = await bridge.listen();
+  const base = `http://127.0.0.1:${addr.port}`;
+  try {
+    for (const badOrigin of ["chrome-extension://x", "chrome-extension://not-a-valid-id"]) {
+      const res = await fetch(`${base}/health`, {
+        headers: { "X-TTD-Bridge-Token": token, Origin: badOrigin },
+      });
+      assert.equal(res.status, 403, `expected 403 for ${badOrigin}`);
+    }
+    const okRes = await fetch(`${base}/health`, {
+      headers: {
+        "X-TTD-Bridge-Token": token,
+        Origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      },
+    });
+    assert.equal(okRes.status, 200);
+  } finally {
+    await bridge.close().catch(() => {});
+  }
+});
+
+test("H3: booking log dedup survives truncated file and writes atomically under concurrency", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-dedup-atomic-"));
+  try {
+    const dedupFile = path.join(tmpDir, ".booking-log-dedup.json");
+    fs.writeFileSync(dedupFile, '{"truncated": ', "utf8");
+    const logger = createBookingCsvLogger({
+      baseDir: tmpDir,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    const jobs = [];
+    for (let i = 0; i < 12; i += 1) {
+      const id = `AT${String(i % 6).padStart(3, "0")}`;
+      jobs.push(
+        logger.logBooking({
+          status: "SUCCESS",
+          service: "Special Entry Darshan",
+          ticketId: id,
+          bookingRefNo: `REF${id}`,
+          amountText: "₹600",
+        }),
+      );
+    }
+    const results = await Promise.all(jobs);
+    const written = results.filter((r) => !r.duplicate);
+    assert.equal(written.length, 6, "expected exactly 6 unique CSV rows across 12 concurrent calls");
+
+    const parsed = JSON.parse(fs.readFileSync(dedupFile, "utf8"));
+    assert.equal(Object.keys(parsed).length, 6);
+    const leftovers = fs.readdirSync(tmpDir).filter((f) => f.endsWith(".tmp"));
+    assert.deepEqual(leftovers, [], "no leftover atomic temp files");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("H4: SSE /dashboard/stream enforces MAX_SSE_CLIENTS cap and frees slots on close", async () => {
+  const token = "s".repeat(48);
+  const bridge = createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "••••1234" }),
+    sendImageFn: async () => ({ messageId: "m-sse" }),
+  });
+  const addr = await bridge.listen();
+  const base = `http://127.0.0.1:${addr.port}`;
+  const controllers = [];
+  const openStream = async () => {
+    const controller = new AbortController();
+    controllers.push(controller);
+    const res = await fetch(`${base}/dashboard/stream`, {
+      headers: { "X-TTD-Bridge-Token": token },
+      signal: controller.signal,
+    });
+    return { res, controller };
+  };
+  try {
+    const maxClients = MAX_SSE_CLIENTS;
+    const opened = [];
+    for (let i = 0; i < maxClients; i += 1) {
+      opened.push(await openStream());
+    }
+    for (const s of opened) {
+      assert.equal(s.res.status, 200);
+    }
+    const overflow = await fetch(`${base}/dashboard/stream`, {
+      headers: { "X-TTD-Bridge-Token": token },
+    });
+    assert.equal(overflow.status, 429, "expected 429 once MAX_SSE_CLIENTS reached");
+
+    for (const c of controllers) c.abort();
+    await new Promise((r) => setTimeout(r, 80));
+
+    const fresh = await openStream();
+    assert.equal(fresh.res.status, 200, "slot should be freed after disconnects");
+    fresh.controller.abort();
+  } finally {
+    for (const c of controllers) {
+      try {
+        c.abort();
+      } catch (_) {}
+    }
     await bridge.close().catch(() => {});
   }
 });
