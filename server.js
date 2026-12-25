@@ -16,6 +16,7 @@ const {
   withTimeout,
   classifyDisconnectReason,
   computeReconnectDelayMs,
+  extractReceiptDeliveryUpdates,
 } = require("./lib/bridge-core");
 const { createBookingCsvLogger } = require("./lib/booking-log");
 
@@ -315,10 +316,19 @@ async function startWhatsAppSocket() {
     }
   });
 
+  // Observe raw WhatsApp receipt stanzas directly so delivered (3) and read (4) ticks
+  // never get dropped by LID/multi-device fromMe heuristics or batched <list> receipts.
+  sock.ws?.on?.("CB:receipt", (node) => {
+    if (sock !== activeSocket) return;
+    const updates = extractReceiptDeliveryUpdates(node);
+    for (const { messageId, statusCode } of updates) {
+      activeBridge?.recordMessageDeliveryStatus?.({ messageId, statusCode });
+    }
+  });
+
   sock.ev.on("messages.update", (updates) => {
     if (sock !== activeSocket || !Array.isArray(updates)) return;
     for (const item of updates) {
-      if (item?.key?.fromMe === false) continue;
       const rawStatus = item?.update?.status;
       if (rawStatus === undefined || rawStatus === null) continue;
       const messageId = String(item?.key?.id || "").trim();
@@ -332,7 +342,6 @@ async function startWhatsAppSocket() {
   sock.ev.on("message-receipt.update", (updates) => {
     if (sock !== activeSocket || !Array.isArray(updates)) return;
     for (const item of updates) {
-      if (item?.key?.fromMe === false) continue;
       const messageId = String(item?.key?.id || "").trim();
       const receipt = item?.receipt;
       if (!messageId || !receipt) continue;

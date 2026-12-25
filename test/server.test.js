@@ -38,6 +38,7 @@ const {
   parseAndValidateBookingLogRequest,
   buildBookingStatusMessage,
   bookingStatusKey,
+  extractReceiptDeliveryUpdates,
 } = require("../lib/bridge-core");
 const {
   CSV_HEADERS,
@@ -3464,7 +3465,7 @@ test("renderDashboardHtml compiles cleanly in vm and updates urgent strip, title
     assert.ok(readPill);
     readPill.click();
     assert.equal(elementsById.get("qrTableBody").children.length, 1);
-    assert.equal(elementsById.get("qrTableBody").children[0].children[5].textContent.includes("👁 read"), true);
+    assert.equal(elementsById.get("qrTableBody").children[0].children[5].textContent.includes("✓✓ read"), true);
     const unreadPill = mockDoc.querySelector('[data-wa-filter="UNREAD"]');
     unreadPill.click();
     assert.equal(elementsById.get("qrTableBody").children.length, 1);
@@ -5767,4 +5768,33 @@ test("stampQrBatchBanner renders payCode in header strip while preserving origin
   const origBody = outPng.data.subarray(stamped.bannerHeight * rowBytes);
   assert.equal(Buffer.compare(origBody, srcPng.data), 0, "original QR pixels must remain untouched byte-for-byte");
   assert.equal(extractVerifiedUpiPayUrlFromPng(stamped.pngBuffer, "₹1,600.00"), payUrl);
+});
+
+test("extractReceiptDeliveryUpdates parses single and batched WhatsApp CB:receipt stanzas safely", () => {
+  // Single delivery receipt (no type attr)
+  assert.deepEqual(
+    extractReceiptDeliveryUpdates({ tag: "receipt", attrs: { id: "3EB0_A", from: "12345@lid", recipient: "919876543210@s.whatsapp.net" } }),
+    [{ messageId: "3EB0_A", statusCode: 3 }],
+  );
+  // Batched read receipt with <list><item id=.../></list>
+  assert.deepEqual(
+    extractReceiptDeliveryUpdates({
+      tag: "receipt",
+      attrs: { id: "3EB0_1", type: "read", from: "12345@lid" },
+      content: [{ tag: "list", content: [{ tag: "item", attrs: { id: "3EB0_2" } }, { tag: "item", attrs: { id: "3EB0_3" } }] }],
+    }),
+    [
+      { messageId: "3EB0_1", statusCode: 4 },
+      { messageId: "3EB0_2", statusCode: 4 },
+      { messageId: "3EB0_3", statusCode: 4 },
+    ],
+  );
+  // Played receipt -> statusCode 4; sender receipt -> statusCode 2
+  assert.deepEqual(extractReceiptDeliveryUpdates({ tag: "receipt", attrs: { id: "3EB0_P", type: "played" } }), [{ messageId: "3EB0_P", statusCode: 4 }]);
+  assert.deepEqual(extractReceiptDeliveryUpdates({ tag: "receipt", attrs: { id: "3EB0_S", type: "sender" } }), [{ messageId: "3EB0_S", statusCode: 2 }]);
+  // Ignored receipt types & errors
+  assert.deepEqual(extractReceiptDeliveryUpdates({ tag: "receipt", attrs: { id: "3EB0_X", type: "read-self" } }), []);
+  assert.deepEqual(extractReceiptDeliveryUpdates({ tag: "receipt", attrs: { id: "3EB0_X", type: "retry" } }), []);
+  assert.deepEqual(extractReceiptDeliveryUpdates({ tag: "receipt", attrs: { id: "3EB0_X", type: "inactive" } }), []);
+  assert.deepEqual(extractReceiptDeliveryUpdates({ tag: "receipt", attrs: { id: "3EB0_X", error: "479" } }), []);
 });
