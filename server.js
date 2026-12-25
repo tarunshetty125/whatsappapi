@@ -84,6 +84,19 @@ function installSignalLogFilter() {
     }
     origWarn(...args);
   };
+  const origError = console.error.bind(console);
+  console.error = (...args) => {
+    const first = typeof args[0] === "string" ? args[0] : "";
+    const second = typeof args[1] === "string" ? args[1] : "";
+    if (
+      first === "Failed to decrypt message with any known session..." ||
+      (first.startsWith("Session error:") &&
+        (/Bad MAC/i.test(first) || second.includes("libsignal/src/session_cipher.js")))
+    ) {
+      return;
+    }
+    origError(...args);
+  };
 }
 
 let activeSocket = null;
