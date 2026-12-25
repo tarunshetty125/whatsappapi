@@ -438,7 +438,14 @@ async function resolveRecipientJid(whatsappNumber, fallbackJid) {
   return resolved;
 }
 
-async function dispatchWhatsAppMessage({ whatsappNumber, jid, content, media = false, onDispatchStart = null }) {
+async function dispatchWhatsAppMessage({
+  whatsappNumber,
+  jid,
+  content,
+  media = false,
+  quoted = null,
+  onDispatchStart = null,
+}) {
   const resolved = await resolveRecipientJid(whatsappNumber, jid);
   const targetJid = resolved.jid || jid;
 
@@ -460,6 +467,7 @@ async function dispatchWhatsAppMessage({ whatsappNumber, jid, content, media = f
         {
           ...(media ? { mediaUploadTimeoutMs: MEDIA_UPLOAD_TIMEOUT_MS } : {}),
           ...(attemptMessageId ? { messageId: attemptMessageId } : {}),
+          ...(quoted ? { quoted } : {}),
         },
       );
     });
@@ -507,11 +515,13 @@ async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption, onDispatch
   });
 }
 
-async function sendStatusMessage({ whatsappNumber, jid, text, onDispatchStart = null }) {
+async function sendStatusMessage({ whatsappNumber, jid, text, quotedMessageId = null, onDispatchStart = null }) {
+  const quoted = quotedMessageId ? sentMessageStore.getFullMessage(quotedMessageId) : null;
   return dispatchWhatsAppMessage({
     whatsappNumber,
     jid,
     content: { text },
+    quoted,
     onDispatchStart,
   });
 }

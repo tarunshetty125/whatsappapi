@@ -29,6 +29,8 @@ const {
   parseSevaMetadata,
   parsePaymentTimerSeconds,
   formatBufferedTimerText,
+  normalizePayCode,
+  generateCustomerPayCode,
   buildCaption,
   parseInrMinorUnits,
   validateVerifiedUpiPayUrl,
@@ -242,22 +244,16 @@ test("bridge rejects unauthenticated requests, rejects invalid PNGs, deduplicate
     const j2 = await r2.json();
     assert.equal(j1.duplicate, false);
     assert.equal(j2.duplicate, true);
+    assert.match(String(j1.payCode || ""), /^\d{4}$/, "send-qr response must include a 4-digit customer payCode");
     assert.equal(sentCalls.length, 1);
     assert.equal(sentCalls[0].jid, "919876543210@s.whatsapp.net");
-    assert.ok(sentCalls[0].caption.includes("🧾 *TTD PAYMENT RECEIPT*"));
-    assert.ok(sentCalls[0].caption.includes("_Tirumala Tirupati Devasthanams_"));
-    assert.ok(sentCalls[0].caption.includes("🎫 *Ticket:* `#5677381`"));
-    assert.ok(!sentCalls[0].caption.includes("*Slot:*"));
-    assert.ok(!sentCalls[0].caption.includes("*Date:*"));
-    assert.ok(sentCalls[0].caption.includes("👤 *Customer:* Tarun Shetty"));
-    assert.ok(sentCalls[0].caption.includes("🛕 *Service:* Special Entry Darshan (×2)"));
-    assert.ok(!sentCalls[0].caption.includes("*Pilgrims"));
-    assert.ok(!sentCalls[0].caption.includes("*Add-ons:*"));
-    assert.ok(!sentCalls[0].caption.includes("*QR Batch:*"));
-    assert.ok(sentCalls[0].caption.includes("💰 *TOTAL: ₹250.00*"));
+    assert.ok(sentCalls[0].caption.includes("⚡ *PAY NOW — QR #1*"));
+    assert.ok(sentCalls[0].caption.includes(`\`ID: ${j1.payCode}\``));
+    assert.ok(!sentCalls[0].caption.includes("5677381"), "backend TTD ticketId must never be exposed in customer caption");
+    assert.ok(!sentCalls[0].caption.includes("₹250.00"), "total amount must not be printed in caption");
     assert.ok(sentCalls[0].caption.includes("⏳ *Pay within: 06:27 mins*"));
     assert.ok(!sentCalls[0].caption.includes("08:57"), "WhatsApp caption timer must subtract 2.5 mins buffer");
-    assert.ok(sentCalls[0].caption.includes("> _Pay via Official UPI — Tap link below or scan QR:_"));
+    assert.ok(sentCalls[0].caption.includes("👇 *Tap to Pay (UPI):*"));
     assert.ok(sentCalls[0].caption.includes(qrIntent), "the image and the caption must carry the exact same verified QR intent");
     assert.ok(!sentCalls[0].caption.includes("┌"), "must avoid fragile ASCII boxes that wrap on mobile Android");
     assert.ok(!sentCalls[0].caption.includes("│"), "must avoid right-edge borders that misalign on proportional mobile fonts");
@@ -369,7 +365,7 @@ test("verified UPI link is accepted only when it is a standard pay intent with t
 
   const caption = buildCaption({ amountText: "₹600.00", verifiedUpiPayUrl: intent });
   assert.ok(caption.includes(intent), "only a verified exact intent is added to WhatsApp caption");
-  assert.ok(caption.includes("Tap link below or scan QR"));
+  assert.ok(caption.includes("Tap to Pay (UPI):"));
   assert.ok(caption.endsWith(intent), "verified UPI link must sit cleanly at the end outside fences");
 
   const longCaption = buildCaption({
@@ -412,12 +408,15 @@ test("createMemoryCacheStore supports Baileys CacheStore API with TTL and bounde
 
 test("createSentMessageStore returns cached proto message across JID variants for Baileys retries", async () => {
   const sentStore = createSentMessageStore({ ttlMs: 1000, maxEntries: 5 });
+  const fakeKey = { id: "BAE5-MSG-001", remoteJid: "917026994673@s.whatsapp.net", fromMe: true };
   const fakeMessage = { imageMessage: { mimetype: "image/png", caption: "Payment QR" } };
-  assert.equal(sentStore.remember({ key: { id: "BAE5-MSG-001", remoteJid: "917026994673@s.whatsapp.net" }, message: fakeMessage }), true);
+  assert.equal(sentStore.remember({ key: fakeKey, message: fakeMessage }), true);
   assert.deepEqual(
     await sentStore.getMessage({ id: "BAE5-MSG-001", remoteJid: "12345@lid", fromMe: true }),
     fakeMessage,
   );
+  assert.deepEqual(sentStore.getFullMessage("BAE5-MSG-001"), { key: fakeKey, message: fakeMessage });
+  assert.equal(sentStore.getFullMessage("UNKNOWN-ID"), null);
   assert.equal(await sentStore.getMessage({ id: "UNKNOWN-ID" }), undefined);
 });
 
@@ -4298,8 +4297,10 @@ test("booking status auto/manual dispatch dedups outcomes and preserves privacy"
     });
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(sentTexts.length, 2, "SUCCESS and FAILED must use distinct status jobs");
-    assert.ok(sentTexts[0].text.includes("TTD BOOKING / PAYMENT FAILED"));
-    assert.ok(sentTexts[1].text.includes("TTD BOOKING CONFIRMED"));
+    assert.ok(sentTexts[0].text.includes("PAYMENT FAILED"));
+    assert.ok(sentTexts[1].text.includes("CONFIRMED"));
+    assert.ok(!sentTexts[0].text.includes("ABC123"), "backend ticketId must never leak in FAILED status message");
+    assert.ok(!sentTexts[1].text.includes("ABC123"), "backend ticketId must never leak in CONFIRMED status message");
 
     const snap = await (await fetch(`${base}/dashboard/data`, { headers })).json();
     assert.equal(snap.bookingStatus.jobs.length, 2);
@@ -4348,7 +4349,7 @@ test("booking status auto/manual dispatch dedups outcomes and preserves privacy"
   );
   assert.ok(formatted.includes("20 Dec 2026"));
   assert.ok(formatted.includes("09:00 AM"));
-  assert.ok(formatted.includes("₹600"));
+  assert.ok(!formatted.includes("₹600"), "total amount must not be printed in booking status message");
   assert.equal(buildBookingStatusMessage({ status: "PENDING", ticketId: "T1" }, {}), "");
   assert.equal(bookingStatusKey("#aBc123", "SUCCESS"), "ABC123:SUCCESS");
 });
@@ -5289,6 +5290,7 @@ test("bridge numbers queued QRs sequentially per recipient without burning numbe
       sent.push({
         number: args.whatsappNumber,
         batchNumber: args.batchNumber,
+        payCode: args.payCode,
         caption: args.caption,
         size: args.pngBuffer.length,
         height: PNG.sync.read(args.pngBuffer).height,
@@ -5345,9 +5347,12 @@ test("bridge numbers queued QRs sequentially per recipient without burning numbe
     assert.equal(sent[0].batchNumber, 1);
     assert.equal(sent[1].batchNumber, 2);
     assert.equal(sent[2].batchNumber, 1);
-    assert.ok(!sent[0].caption.includes("QR Batch:*"));
+    assert.ok(sent[0].caption.includes("⚡ *PAY NOW — QR #1*"));
+    assert.ok(sent[0].caption.includes(`\`ID: ${sent[0].payCode}\``));
     assert.ok(sent[0].caption.includes(payUrl));
-    assert.ok(!sent[1].caption.includes("QR Batch:*"));
+    assert.ok(sent[1].caption.includes("⚡ *PAY NOW — QR #2*"));
+    assert.ok(sent[1].caption.includes(`\`ID: ${sent[1].payCode}\``));
+    assert.notEqual(sent[0].payCode, sent[1].payCode);
     assert.ok(sent[0].height > PNG.sync.read(qrPngBuf).height);
   } finally {
     await bridge.close().catch(() => {});
@@ -5588,4 +5593,178 @@ test("H4: SSE /dashboard/stream enforces MAX_SSE_CLIENTS cap and frees slots on 
     }
     await bridge.close().catch(() => {});
   }
+});
+
+test("customer payCode is random, never leaks backend ticketId/bookingRefNo, and links multi-QR status + quoted replies + restart recovery", async () => {
+  assert.equal(normalizePayCode("  ab-12  "), "AB12");
+  assert.equal(normalizePayCode("12"), "");
+  const used = new Set(["1234", "5678"]);
+  const generated = generateCustomerPayCode(used);
+  assert.match(generated, /^\d{4}$/);
+  assert.ok(!used.has(generated));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ttd-paycode-multi-"));
+  const token = "paycode-multi-token-123456";
+  const sentImages = [];
+  const sentTexts = [];
+  const logger = createBookingCsvLogger({ baseDir: tmpDir, logger: { log() {}, warn() {} } });
+  const payUrl1 = "upi://pay?pa=ttd@sbi&pn=TTD&tr=TR1111&am=1600.00&cu=INR";
+  const payUrl2 = "upi://pay?pa=ttd@sbi&pn=TTD&tr=TR2222&am=1600.00&cu=INR";
+  const qr1 = `data:image/png;base64,${makeQrPngBuffer(payUrl1).toString("base64")}`;
+  const qr2 = `data:image/png;base64,${makeQrPngBuffer(payUrl2).toString("base64")}`;
+
+  const makeBridge = () => createBridgeServer({
+    host: "127.0.0.1",
+    port: 0,
+    expectedToken: token,
+    minSendIntervalMs: 0,
+    enableQrBatchBanner: true,
+    autoSendBookingStatus: true,
+    autoStatusSuccessDelayMs: 0,
+    qrHistoryDir: tmpDir,
+    sentDedupFilePath: path.join(tmpDir, "sent-dedup.json"),
+    getSocketState: () => ({ connected: true, selfPhoneMasked: "+91••••0000" }),
+    sendImageFn: async (args) => {
+      const id = `QR-MSG-${sentImages.length + 1}`;
+      sentImages.push({ ...args, messageId: id });
+      return { messageId: id };
+    },
+    sendTextFn: async (args) => {
+      const id = `ST-MSG-${sentTexts.length + 1}`;
+      sentTexts.push({ ...args, messageId: id });
+      return { messageId: id };
+    },
+    logBookingFn: (entry) => logger.logBooking(entry),
+    getDashboardBookingsFn: (dateStamp) => logger.readBookings(dateStamp),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  let bridgeA = makeBridge();
+  let bridgeB = null;
+  try {
+    const addrA = await bridgeA.listen();
+    const baseA = `http://127.0.0.1:${addrA.port}`;
+    const headers = { "Content-Type": "application/json", "X-TTD-Bridge-Token": token };
+
+    // Send 2 QRs to the SAME WhatsApp number
+    const r1 = await (await fetch(`${baseA}/send-qr`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Shivashankar 1",
+        amountText: "₹1,600.00",
+        timerText: "Approve payment within 09:59 mins",
+        dedupKey: "multi-qr-1",
+        paymentDetails: {
+          serviceLabel: "Sri Srinivasa Divyaanugraha Homam (Sapthagiri Gau Pradakshina Shala)",
+          ticketId: "6765367",
+          pilgrimCount: 2,
+          pilgrimNames: "K Ranjitha, A Bharata",
+        },
+        qrDataUrl: qr1,
+      }),
+    })).json();
+    const r2 = await (await fetch(`${baseA}/send-qr`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        whatsappNumber: "9876543210",
+        contactPerson: "Shivashankar 2",
+        amountText: "₹1,600.00",
+        timerText: "Approve payment within 09:59 mins",
+        dedupKey: "multi-qr-2",
+        paymentDetails: {
+          serviceLabel: "Sri Srinivasa Divyaanugraha Homam (Sapthagiri Gau Pradakshina Shala)",
+          ticketId: "6765368",
+          pilgrimCount: 2,
+          pilgrimNames: "Ramesh Kumar, Sita Devi",
+        },
+        qrDataUrl: qr2,
+      }),
+    })).json();
+
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.match(String(r1.payCode), /^\d{4}$/);
+    assert.match(String(r2.payCode), /^\d{4}$/);
+    assert.notEqual(r1.payCode, r2.payCode, "two QRs for the same customer must get distinct payCodes");
+    assert.equal(sentImages.length, 2);
+    assert.ok(sentImages[0].caption.includes(`⚡ *PAY NOW — QR #1* • \`ID: ${r1.payCode}\``));
+    assert.ok(sentImages[1].caption.includes(`⚡ *PAY NOW — QR #2* • \`ID: ${r2.payCode}\``));
+    assert.ok(!sentImages[0].caption.includes("6765367"), "QR #1 caption must not expose backend ticketId");
+    assert.ok(!sentImages[1].caption.includes("6765368"), "QR #2 caption must not expose backend ticketId");
+    assert.ok(!sentImages[0].caption.includes("Sapthagiri Gau Pradakshina Shala"), "verbose hall parenthetical should be stripped");
+    assert.ok(sentImages[0].caption.includes("👥 K Ranjitha, A Bharata"));
+
+    // Confirm QR #1 on bridgeA -> must match QR #1, ID: r1.payCode, and quote QR-MSG-1
+    await fetch(`${baseA}/log-booking`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        status: "SUCCESS",
+        service: "Sri Srinivasa Divyaanugraha Homam (Sapthagiri Gau Pradakshina Shala)",
+        ticketId: "6765367",
+        bookingRefNo: "IS26122500999",
+        amountText: "₹1,600",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sentTexts.length, 1);
+    assert.ok(sentTexts[0].text.includes(`✅ *CONFIRMED — QR #1* • \`ID: ${r1.payCode}\``));
+    assert.ok(sentTexts[0].text.includes("_Paid & confirmed — you can pay the next QR now._"));
+    assert.ok(!sentTexts[0].text.includes("6765367"), "status message must not expose backend ticketId");
+    assert.ok(!sentTexts[0].text.includes("IS26122500999"), "status message must not expose backend bookingRefNo");
+    assert.equal(sentTexts[0].quotedMessageId, "QR-MSG-1", "status message must quote original QR message");
+
+    // Restart bridge and confirm QR #2 -> must recover payCode, batchNumber, and qrMessageId from persisted QR history
+    await bridgeA.close();
+    bridgeA = null;
+    bridgeB = makeBridge();
+    const addrB = await bridgeB.listen();
+    const baseB = `http://127.0.0.1:${addrB.port}`;
+    await fetch(`${baseB}/log-booking`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        status: "FAILED",
+        service: "Sri Srinivasa Divyaanugraha Homam",
+        ticketId: "6765368",
+        bookingRefNo: "IS26122501000",
+        amountText: "₹1,600",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sentTexts.length, 2);
+    assert.ok(sentTexts[1].text.includes(`❌ *PAYMENT FAILED — QR #2* • \`ID: ${r2.payCode}\``));
+    assert.ok(!sentTexts[1].text.includes("6765368"));
+    assert.ok(!sentTexts[1].text.includes("IS26122501000"));
+    assert.equal(sentTexts[1].quotedMessageId, "QR-MSG-2", "restart recovery must preserve qrMessageId for quoted reply");
+  } finally {
+    if (bridgeA) await bridgeA.close().catch(() => {});
+    if (bridgeB) await bridgeB.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("stampQrBatchBanner renders payCode in header strip while preserving original QR pixels byte-for-byte", () => {
+  const { stampQrBatchBanner } = require("../lib/qr-batch-banner");
+  const payUrl = "upi://pay?pa=ttd@sbi&pn=TTD&tr=TR9999&am=1600.00&cu=INR";
+  const srcPngBuf = makeQrPngBuffer(payUrl);
+  const srcPng = PNG.sync.read(srcPngBuf);
+
+  const stamped = stampQrBatchBanner(srcPngBuf, {
+    batchNumber: 2,
+    payCode: "4821",
+    pilgrimNames: "K Ranjitha, A Bharata",
+  });
+  assert.equal(stamped.stamped, true);
+  assert.ok(stamped.bannerHeight > 0);
+  const outPng = PNG.sync.read(stamped.pngBuffer);
+  assert.equal(outPng.width, srcPng.width);
+  assert.equal(outPng.height, srcPng.height + stamped.bannerHeight);
+  const rowBytes = srcPng.width * 4;
+  const origBody = outPng.data.subarray(stamped.bannerHeight * rowBytes);
+  assert.equal(Buffer.compare(origBody, srcPng.data), 0, "original QR pixels must remain untouched byte-for-byte");
+  assert.equal(extractVerifiedUpiPayUrlFromPng(stamped.pngBuffer, "₹1,600.00"), payUrl);
 });
