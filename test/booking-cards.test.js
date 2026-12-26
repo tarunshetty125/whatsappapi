@@ -153,18 +153,41 @@ test("POST /send-booking-card sends PNG once, quotes QR, suppresses 30s auto-tex
     assert.equal(ackRes.updated, true);
     assert.equal(ackRes.deliveryAck, 4);
 
-    // 9. Dashboard snapshot exposes separate bookingCards array with no raw phone numbers
+    // 9. Dashboard snapshot exposes separate bookingCards array with no raw phone numbers + saved 0600 PNG
     const dashRes = await fetch(`${base}/dashboard/data`, { headers });
     const dash = await dashRes.json();
     assert.equal(dash.bookingCards.length, 1);
     assert.equal(dash.bookingCards[0].deliveryAck, 4);
     assert.equal(dash.bookingCards[0].recipientMasked, "••••3210");
+    assert.equal(dash.bookingCards[0].hasPng, true);
     assert.ok(!JSON.stringify(dash.bookingCards).includes("9876543210"));
 
-    // 10. Dashboard HTML compiles cleanly and contains Booking Cards tab/table
+    const savedDay = dash.bookingCards[0].dayStamp;
+    const savedSeq = dash.bookingCards[0].seq;
+    const savedPngPath = path.join(tmpDir, `booking-cards-${savedDay}`, `card-${savedSeq}.png`);
+    assert.ok(fs.existsSync(savedPngPath));
+    assert.equal(fs.statSync(savedPngPath).mode & 0o777, 0o600);
+
+    // 9b. Preview endpoint enforces auth, blocks traversal/bad params, and serves exact PNG bytes
+    const unauthPreview = await fetch(`${base}/dashboard/booking-card-preview?dayStamp=${savedDay}&seq=${savedSeq}`);
+    assert.equal(unauthPreview.status, 401);
+    const badSeq = await fetch(`${base}/dashboard/booking-card-preview?dayStamp=${savedDay}&seq=../1`, { headers });
+    assert.equal(badSeq.status, 400);
+    const badDate = await fetch(`${base}/dashboard/booking-card-preview?dayStamp=2026-12-XX&seq=${savedSeq}`, { headers });
+    assert.equal(badDate.status, 400);
+    const okPreview = await fetch(`${base}/dashboard/booking-card-preview?dayStamp=${savedDay}&seq=${savedSeq}`, { headers });
+    assert.equal(okPreview.status, 200);
+    assert.equal(okPreview.headers.get("content-type"), "image/png");
+    const previewBytes = Buffer.from(await okPreview.arrayBuffer());
+    assert.deepEqual(previewBytes, fs.readFileSync(savedPngPath));
+
+    // 10. Dashboard CSP allows blob: preview images and HTML compiles cleanly
+    const dashHtmlRes = await fetch(`${base}/dashboard`);
+    assert.ok(dashHtmlRes.headers.get("content-security-policy").includes("img-src 'self' blob:"));
     const html = renderDashboardHtml({ initialDate: "2026-12-26" });
     assert.ok(html.includes('id="navCardsBtn"'));
     assert.ok(html.includes('id="bookingCardsSection"'));
+    assert.ok(html.includes('id="cardPreviewModal"'));
     const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
     assert.ok(scriptMatch, "expected inline dashboard script");
     new vm.Script(scriptMatch[1]);

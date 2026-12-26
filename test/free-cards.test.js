@@ -89,6 +89,18 @@ test("Free Sevas isolated store supports stage -> dashboard Send, direct send, d
     assert.equal(fs.statSync(jsonFile).mode & 0o777, 0o600);
     assert.equal(fs.statSync(pngFile).mode & 0o777, 0o600);
 
+    // 2b. Preview endpoint supports kind=free with auth, kind allowlist, and strict store isolation
+    const unauthPreview = await fetch(`${base}/dashboard/booking-card-preview?kind=free&dayStamp=${dayStamp}&seq=${stageJson.card.seq}`);
+    assert.equal(unauthPreview.status, 401);
+    const badKind = await fetch(`${base}/dashboard/booking-card-preview?kind=qr&dayStamp=${dayStamp}&seq=${stageJson.card.seq}`, { headers });
+    assert.equal(badKind.status, 400);
+    const wrongStore = await fetch(`${base}/dashboard/booking-card-preview?kind=booking&dayStamp=${dayStamp}&seq=${stageJson.card.seq}`, { headers });
+    assert.equal(wrongStore.status, 404);
+    const okPreview = await fetch(`${base}/dashboard/booking-card-preview?kind=free&dayStamp=${dayStamp}&seq=${stageJson.card.seq}`, { headers });
+    assert.equal(okPreview.status, 200);
+    assert.equal(okPreview.headers.get("content-type"), "image/png");
+    assert.deepEqual(Buffer.from(await okPreview.arrayBuffer()), fs.readFileSync(pngFile));
+
     // 3. Dashboard snapshot keeps Free Sevas completely isolated from Booking Cards
     const dashBefore = await (await fetch(`${base}/dashboard/data`, { headers })).json();
     assert.equal(dashBefore.bookingCards.length, 0);
