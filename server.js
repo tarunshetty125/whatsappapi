@@ -523,7 +523,8 @@ async function dispatchWhatsAppMessage({
   }
 }
 
-async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption, onDispatchStart = null }) {
+async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption, quotedMessageId = null, onDispatchStart = null }) {
+  const quoted = quotedMessageId ? sentMessageStore.getFullMessage(quotedMessageId) : null;
   return dispatchWhatsAppMessage({
     whatsappNumber,
     jid,
@@ -533,6 +534,7 @@ async function sendQrImage({ whatsappNumber, jid, pngBuffer, caption, onDispatch
       caption,
     },
     media: true,
+    quoted,
     onDispatchStart,
   });
 }
@@ -575,7 +577,7 @@ async function main() {
     waitForConnectionFn: () => waitForConnectedSocket(RECONNECT_GRACE_MS),
     sendImageFn: sendQrImage,
     sendTextFn: sendStatusMessage,
-    autoSendBookingStatus: process.env.TTD_BRIDGE_AUTO_STATUS_SEND !== "0",
+    autoSendBookingStatus: process.env.TTD_BRIDGE_AUTO_STATUS_SEND === "1",
     autoStatusSuccessDelayMs: AUTO_STATUS_SUCCESS_DELAY_MS,
     resolveJidFn: resolveRecipientJid,
     sentDedupFilePath: SENT_DEDUP_FILE,

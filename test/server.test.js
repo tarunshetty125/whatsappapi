@@ -252,7 +252,7 @@ test("bridge rejects unauthenticated requests, rejects invalid PNGs, deduplicate
     assert.ok(sentCalls[0].caption.includes(`\`ID: ${j1.payCode}\``));
     assert.ok(!sentCalls[0].caption.includes("5677381"), "backend TTD ticketId must never be exposed in customer caption");
     assert.ok(!sentCalls[0].caption.includes("₹250.00"), "total amount must not be printed in caption");
-    assert.ok(sentCalls[0].caption.includes("⏳ *Pay within: 06:27 mins*"));
+    assert.ok(!sentCalls[0].caption.includes("Pay within:"), "timer line is commented out in QR caption");
     assert.ok(!sentCalls[0].caption.includes("08:57"), "WhatsApp caption timer must subtract 2.5 mins buffer");
     assert.ok(sentCalls[0].caption.includes("👇 *Tap to Pay (UPI):*"));
     assert.ok(sentCalls[0].caption.includes(qrIntent), "the image and the caption must carry the exact same verified QR intent");
@@ -901,7 +901,8 @@ test("formatBufferedTimerText subtracts 2.5 minutes for WhatsApp caption only an
     amountText: "₹250.00",
     timerText: "Approve payment within 09:56 mins",
   });
-  assert.ok(caption.includes("Pay within: 07:26 mins"));
+  assert.ok(!caption.includes("Pay within:"), "timer line is commented out in QR caption");
+  assert.ok(!caption.includes("👤"), "name line is commented out in QR caption");
 });
 
 test("booking CSV logger enforces auth, formula escaping, STATUS:SERVICE:ID dedup, route-only paths, and zero PII columns", async () => {
@@ -4348,8 +4349,8 @@ test("booking status auto/manual dispatch dedups outcomes and preserves privacy"
     { status: "FAILED", ticketId: "T1" },
     { serviceLabel: "Special Entry Darshan", dateLabel: "20 Dec 2026", slotLabel: "09:00 AM", amountText: "₹600", contactPerson: "Buyer" },
   );
-  assert.ok(formatted.includes("20 Dec 2026"));
-  assert.ok(formatted.includes("09:00 AM"));
+  assert.ok(!formatted.includes("20 Dec 2026"), "date line is commented out in status message");
+  assert.ok(!formatted.includes("09:00 AM"), "slot line is commented out in status message");
   assert.ok(!formatted.includes("₹600"), "total amount must not be printed in booking status message");
   assert.equal(buildBookingStatusMessage({ status: "PENDING", ticketId: "T1" }, {}), "");
   assert.equal(bookingStatusKey("#aBc123", "SUCCESS"), "ABC123:SUCCESS");
@@ -5696,7 +5697,7 @@ test("customer payCode is random, never leaks backend ticketId/bookingRefNo, and
     assert.ok(!sentImages[0].caption.includes("6765367"), "QR #1 caption must not expose backend ticketId");
     assert.ok(!sentImages[1].caption.includes("6765368"), "QR #2 caption must not expose backend ticketId");
     assert.ok(!sentImages[0].caption.includes("Sapthagiri Gau Pradakshina Shala"), "verbose hall parenthetical should be stripped");
-    assert.ok(sentImages[0].caption.includes("👥 K Ranjitha, A Bharata"));
+    assert.ok(!sentImages[0].caption.includes("👥 K Ranjitha, A Bharata"), "pilgrim names line is commented out in QR caption");
 
     // Confirm QR #1 on bridgeA -> must match QR #1, ID: r1.payCode, and quote QR-MSG-1
     await fetch(`${baseA}/log-booking`, {
